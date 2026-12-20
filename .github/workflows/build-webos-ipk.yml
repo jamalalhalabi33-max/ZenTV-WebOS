@@ -19,8 +19,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
-          cache: 'npm'
+          node-version: '22'
 
       - name: Setup Python (for exact webOS icon & splash sizing)
         uses: actions/setup-python@v5
@@ -31,7 +30,12 @@ jobs:
         run: python -m pip install --upgrade pip pillow
 
       - name: Install npm dependencies
-        run: npm ci
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
 
       - name: Build web app bundle
         run: npm run build
