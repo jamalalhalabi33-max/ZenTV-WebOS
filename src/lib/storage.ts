@@ -23,7 +23,9 @@ export function getDefaultSettings(): AppSettings {
     playerEngine: isWebOsRuntime() ? 'lg-hardware' : 'web',
     stalkerhekEnabled: true,
     hlsModeEnabled: true,
-    videoFit: 'contain',
+    matchSourceMode: 'default',
+    beinFavoriteCategoryId: '',
+    beinFavoriteCategoryName: '',
   };
 }
 
@@ -46,10 +48,18 @@ export function loadSettings(): AppSettings {
         typeof parsed.hlsModeEnabled === 'boolean'
           ? parsed.hlsModeEnabled
           : defaults.hlsModeEnabled,
-      videoFit:
-        parsed.videoFit === 'contain' || parsed.videoFit === 'fill' || parsed.videoFit === 'cover'
-          ? parsed.videoFit
-          : defaults.videoFit,
+      matchSourceMode:
+        parsed.matchSourceMode === 'bein_ar' || parsed.matchSourceMode === 'default'
+          ? parsed.matchSourceMode
+          : defaults.matchSourceMode,
+      beinFavoriteCategoryId:
+        typeof parsed.beinFavoriteCategoryId === 'string'
+          ? parsed.beinFavoriteCategoryId.trim()
+          : '',
+      beinFavoriteCategoryName:
+        typeof parsed.beinFavoriteCategoryName === 'string'
+          ? parsed.beinFavoriteCategoryName.trim()
+          : '',
     };
   } catch {
     return defaults;

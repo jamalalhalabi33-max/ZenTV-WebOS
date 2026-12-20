@@ -16,6 +16,7 @@ const https = require('https');
 const crypto = require('crypto');
 const urlMod = require('url');
 const net = require('net');
+const zlib = require('zlib');
 
 const PROXY_PORT = 17788;
 const REQUEST_TIMEOUT_MS = 18000;
@@ -695,8 +696,28 @@ function readJsonBody(req) {
   });
 }
 
-function startProxyServer() {
-  if (httpServer) return;
+let httpServerListening = false;
+const startReadyCallbacks = [];
+
+function startProxyServer(onReady) {
+  if (httpServer) {
+    if (httpServerListening) {
+      if (typeof onReady === 'function') onReady();
+    } else if (typeof onReady === 'function') {
+      startReadyCallbacks.push(onReady);
+    }
+    return;
+  }
+  if (typeof onReady === 'function') startReadyCallbacks.push(onReady);
+
+  function flushReady() {
+    httpServerListening = true;
+    while (startReadyCallbacks.length > 0) {
+      const cb = startReadyCallbacks.shift();
+      try { if (typeof cb === 'function') cb(); } catch (_e) {}
+    }
+  }
+
   httpServer = http.createServer(function (req, res) {
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
@@ -897,6 +918,28 @@ function startProxyServer() {
       return sendJson(res, 200, { ok: Boolean(s) });
     }
 
+    function buildTargetMediaHeaders(session, targetUrl, rangeHeader) {
+      let samePortalHost = true;
+      try {
+        const portalHost = urlMod.parse(session.portal.endpointUrl || session.portal.portalUrl || '').hostname;
+        const targetHost = urlMod.parse(targetUrl || '').hostname;
+        if (portalHost && targetHost) {
+          samePortalHost = sameRootDomain(portalHost, targetHost);
+        }
+      } catch (_e) {
+        samePortalHost = false;
+      }
+      const hdrs = samePortalHost
+        ? buildPortalHeaders(session.portal, session.portal.lastToken)
+        : {
+            'User-Agent': getStbProfile(session.portal.stbModel).userAgent,
+            Accept: '*/*',
+            'Accept-Encoding': 'identity',
+          };
+      if (rangeHeader) hdrs.Range = rangeHeader;
+      return hdrs;
+    }
+
     const m3uMatch = pathname.match(/^\/api\/stalkerhek\/live\/([^/]+)\/(index\.m3u8|sub)$/);
     if (m3uMatch) {
       const s = sessions.get(m3uMatch[1]);
@@ -904,12 +947,12 @@ function startProxyServer() {
       const isIndex = m3uMatch[2] === 'index.m3u8';
       const target = isIndex ? s.upstreamUrl : String(parsed.query.url || '');
       if (!target) { res.writeHead(400); return res.end('Missing url'); }
-      return fetchText(target, buildPortalHeaders(s.portal, s.portal.lastToken), 20000)
+      return fetchText(target, buildTargetMediaHeaders(s, target, null), 20000)
         .then(function (out) {
           if ((out.status < 200 || out.status >= 300 || !isValidM3u8(out.text)) && isIndex) {
             return refreshSessionLink(s).then(function (ok) {
               if (!ok) return out;
-              return fetchText(s.upstreamUrl, buildPortalHeaders(s.portal, s.portal.lastToken), 20000);
+              return fetchText(s.upstreamUrl, buildTargetMediaHeaders(s, s.upstreamUrl, null), 20000);
             });
           }
           return out;
@@ -945,9 +988,7 @@ function startProxyServer() {
       const target = forceSession ? s.upstreamUrl : String(parsed.query.url || '');
       if (!target) { res.writeHead(400); return res.end('Missing url'); }
       function openMedia(u) {
-        const h = buildPortalHeaders(s.portal, s.portal.lastToken);
-        if (req.headers.range) h.Range = req.headers.range;
-        return rawRequest(u, h, 30000, 5);
+        return rawRequest(u, buildTargetMediaHeaders(s, u, req.headers.range), 30000, 5);
       }
       return openMedia(target)
         .then(function (out) {
@@ -996,9 +1037,25 @@ function startProxyServer() {
 
     // --- Matches Tab API & Proxy Routes (fabor-tv.to/fabor5/) ---
     if (pathname === '/api/matches' && req.method === 'GET') {
+      const mode = String((parsed.query && parsed.query.mode) || '');
       return fetchMatchesBoard()
+        .then(function (data) {
+          if (mode === 'bein_ar') {
+            return annotateBeinMatchesWebOs(data.matches || []).then(function (annotated) {
+              return { matches: annotated, fetchedAt: data.fetchedAt };
+            });
+          }
+          return data;
+        })
         .then(function (data) { sendJson(res, 200, data); })
         .catch(function (e) { sendJson(res, 502, { error: e.message || 'Failed to load matches' }); });
+    }
+
+    if (pathname === '/api/matches/bein-schedule' && req.method === 'GET') {
+      const force = parsed.query && (parsed.query.refresh === '1' || parsed.query.refresh === 'true');
+      return getBeinScheduleWebOs(force)
+        .then(function (data) { sendJson(res, 200, data); })
+        .catch(function (e) { sendJson(res, 502, { error: e.message || 'Failed to load beIN schedule' }); });
     }
 
     if (pathname === '/api/matches/resolve' && req.method === 'POST') {
@@ -1133,75 +1190,19 @@ function startProxyServer() {
       }).catch(function () { if (!res.headersSent) { res.writeHead(404); res.end(); } });
     }
 
-    if (pathname === '/api/matches/embed' && req.method === 'GET') {
-      const target = String(parsed.query.url || '').trim();
-      const rawRef = String(parsed.query.ref || '').trim();
-      if (!target) { res.writeHead(400); return res.end('Missing url'); }
-      const pTarget = urlMod.parse(target);
-      if (pTarget.protocol !== 'http:' && pTarget.protocol !== 'https:') {
-        res.writeHead(400); return res.end('Invalid url');
-      }
-      let referer = MATCHES_ORIGIN;
-      if (rawRef) {
-        const pRef = urlMod.parse(rawRef);
-        if (pRef.protocol === 'http:' || pRef.protocol === 'https:') referer = rawRef;
-      }
-      return fetchText(target, {
-        'User-Agent': MATCHES_UA,
-        Accept: 'text/html,application/xhtml+xml,*/*',
-        Referer: referer,
-      }, 15000).then(function (out) {
-        if (out.status < 200 || out.status >= 300) {
-          res.writeHead(out.status || 502); return res.end('Embed unavailable');
-        }
-        const finalParsed = urlMod.parse(out.finalUrl);
-        const embOrigin = (finalParsed.protocol || 'https:') + '//' + (finalParsed.host || '');
-        const adRe = /b7e2d91f|llvpn\.com|tag\.min\.js|disable-devtools|DisableDevtool|telegram|t\.me\/|betting|googlesyndication|doubleclick|popunder|adsterra/i;
-        let cleaned = out.text.replace(/<script\b[^>]*>(?:(?!<\/script>)[\s\S])*?<\/script>/gi, function (tag) {
-          return adRe.test(tag) ? '' : tag;
-        });
-        cleaned = cleaned.replace(/<base\b[^>]*>/gi, '');
-        const escBase = out.finalUrl.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        const originLit = JSON.stringify(embOrigin).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
-        const inj = '<base href="' + escBase + '">' +
-          '<style>html,body{margin:0!important;padding:0!important;width:100vw!important;height:100vh!important;overflow:hidden!important;background:#000!important}' +
-          '.player-container,#rmpPlayer,video{width:100vw!important;height:100vh!important;object-fit:contain!important;background:#000!important}' +
-          '.embed-btn,#embedModal,.albaplayer_name,[class*="telegram"],[id*="telegram"],[class*="promo"],[class*="betting"],a[href*="t.me/"]{display:none!important;visibility:hidden!important;pointer-events:none!important}' +
-          '.rmp-control-bar,.rmp-module-area,.rmp-overlay-button{opacity:0;transition:opacity 150ms ease}' +
-          'body.zen-controls-open .rmp-control-bar,body.zen-controls-open .rmp-module-area{opacity:1}</style>' +
-          '<script>(function(){window.__isTV=true;window.open=function(){return null;};var EO=' + originLit + ';' +
-          'var AR=/b7e2d91f|llvpn\\.com|tag\\.min\\.js|telegram|t\\.me\\/|betting|googlesyndication|doubleclick|popunder|adsterra/i;' +
-          '["localStorage","sessionStorage"].forEach(function(n){try{window[n].setItem("__z","1");window[n].removeItem("__z");}catch(_e){var s={};try{Object.defineProperty(window,n,{value:{getItem:function(k){return s[k]||null;},setItem:function(k,v){s[k]=String(v);},removeItem:function(k){delete s[k];},clear:function(){s={};},key:function(i){return Object.keys(s)[i]||null;},get length(){return Object.keys(s).length;}},configurable:true});}catch(_e2){}}});' +
-          'if(typeof window.fetch==="function"){var of=window.fetch;window.fetch=function(u,o){if(typeof u==="string"&&u.charAt(0)==="/"&&u.charAt(1)!=="/"){if(AR.test(u))return Promise.resolve(new Response("",{status:204}));u=EO+u;}else if(typeof u==="string"&&AR.test(u)){return Promise.resolve(new Response("",{status:204}));}return of.call(this,u,o);};}' +
-          'var oo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){if(typeof u==="string"&&u.charAt(0)==="/"&&u.charAt(1)!=="/"){arguments[1]=EO+u;}return oo.apply(this,arguments);};' +
-          'var oa=Node.prototype.appendChild;Node.prototype.appendChild=function(n){if(n&&n.tagName){var t=n.tagName.toUpperCase();if(t==="SCRIPT"&&AR.test(n.src||n.textContent||""))return n;if(t==="IFRAME"&&AR.test(n.src||""))return n;if(t==="A"&&/t\\.me\\/|telegram/i.test(n.href||""))return n;}return oa.call(this,n);};' +
-          'var ht=null;function wk(){if(!document.body)return;document.body.classList.add("zen-controls-open");if(ht)clearTimeout(ht);ht=setTimeout(function(){document.body.classList.remove("zen-controls-open");},2000);}' +
-          '["mousemove","keydown","touchstart"].forEach(function(e){window.addEventListener(e,wk,{passive:true});});' +
-          'function ap(v){if(!v||v.__za)return;v.__za=true;v.autoplay=true;v.playsInline=true;var p=v.play();if(p&&p.catch){p.catch(function(){v.muted=true;var p2=v.play();if(p2&&p2.catch)p2.catch(function(){});var um=function(){v.muted=false;window.removeEventListener("pointerdown",um,true);window.removeEventListener("keydown",um,true);};window.addEventListener("pointerdown",um,true);window.addEventListener("keydown",um,true);});}}' +
-          'function sw(){var vs=document.querySelectorAll("video");for(var i=0;i<vs.length;i++)ap(vs[i]);var ds=document.querySelectorAll("div,section,aside");for(var j=0;j<ds.length;j++){var el=ds[j];if(!el||el.querySelector("video"))continue;var tx=el.textContent||"";if(tx.length>0&&tx.length<400&&/Top Betting Channel|Football Betting Predictions|subscribers earning daily/i.test(tx))el.remove();}}' +
-          'new MutationObserver(sw).observe(document.documentElement,{childList:true,subtree:true});document.addEventListener("DOMContentLoaded",sw);setInterval(sw,800);})();</script>';
-        const finalHtml = /<head\b[^>]*>/i.test(cleaned)
-          ? cleaned.replace(/<head\b[^>]*>/i, function (m) { return m + '\n' + inj; })
-          : inj + '\n' + cleaned;
-        res.writeHead(200, {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-store',
-          'Referrer-Policy': 'no-referrer',
-        });
-        res.end(finalHtml);
-      }).catch(function (e) { if (!res.headersSent) { res.writeHead(502); res.end(e.message); } });
-    }
-
     res.writeHead(404);
     res.end('Not found');
   });
 
-  httpServer.on('error', function () {
-    // Port already bound by existing service instance — ignore
+  httpServer.on('error', function (err) {
+    // Port already bound by existing service instance — still signal ready
+    if (err && err.code === 'EADDRINUSE') {
+      flushReady();
+    }
   });
 
   httpServer.listen(PROXY_PORT, '127.0.0.1', function () {
-    // Bound locally inside LG webOS TV
+    flushReady();
   });
 }
 
@@ -1576,6 +1577,404 @@ function resolveMatchStreamsWebOs(watchUrl, externalMatchId, matchCardId) {
     });
 }
 
+// --- Zero-dependency Bein Mode Arabic EPG Engine ---
+const BEIN_YK_URL = 'https://www.yallakora.com/match-center';
+const BEIN_EPG_URLS = [
+  'https://epgshare01.online/epgshare01/epg_ripper_BEIN1.xml.gz',
+  'https://raw.githubusercontent.com/epgshare01/share01/master/epg_ripper_BEIN1.xml.gz',
+];
+const BEIN_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+let beinCachedEntries = [];
+let beinCachedFetchedAt = 0;
+let beinCachedExpiresAt = 0;
+let beinInflight = null;
+
+function beinNormDigits(s) {
+  return String(s || '')
+    .replace(/٠/g, '0').replace(/١/g, '1').replace(/٢/g, '2').replace(/٣/g, '3').replace(/٤/g, '4')
+    .replace(/٥/g, '5').replace(/٦/g, '6').replace(/٧/g, '7').replace(/٨/g, '8').replace(/٩/g, '9')
+    .replace(/۰/g, '0').replace(/۱/g, '1').replace(/۲/g, '2').replace(/۳/g, '3').replace(/۴/g, '4')
+    .replace(/۵/g, '5').replace(/۶/g, '6').replace(/۷/g, '7').replace(/۸/g, '8').replace(/۹/g, '9');
+}
+
+function beinNormTeam(raw) {
+  if (!raw) return '';
+  let s = String(raw).toLowerCase();
+  if (typeof s.normalize === 'function') s = s.normalize('NFD');
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const code = ch.charCodeAt(0);
+    if (ch === 'أ' || ch === 'إ' || ch === 'آ' || ch === 'ٱ') out += 'ا';
+    else if (ch === 'ى' || ch === 'ی') out += 'ي';
+    else if (ch === 'ة') out += 'ه';
+    else if (ch === 'ؤ') out += 'و';
+    else if (ch === 'ئ') out += 'ي';
+    else if (ch === 'ک') out += 'ك';
+    else if (ch === 'ı') out += 'i';
+    else if (ch === 'ø') out += 'o';
+    else if (ch === 'ł') out += 'l';
+    else if (ch === 'æ') out += 'ae';
+    else if (ch === 'œ') out += 'oe';
+    else if (ch === 'ß') out += 'ss';
+    else if (ch === 'đ') out += 'd';
+    else if (ch === 'ـ') continue;
+    else if ((code >= 0x064b && code <= 0x065f) || code === 0x0670) continue;
+    else if (code >= 0x0300 && code <= 0x036f) continue;
+    else out += ch;
+  }
+  return out
+    .replace(/[^a-z0-9\u0600-\u06ff\s]/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^(?:fc|cf|sc|ac|afc|sfc|as|ss|ssc|sv|vfb|vfl|rb|cd|ud|rcd|rc|sd|us|fsv|tsg|nk|fk|sk|bk)\s+/i, '')
+    .replace(/\s+(?:fc|cf|sc|ac|afc|sfc|fk|sk|bk)$/i, '')
+    .trim();
+}
+
+function beinStripAl(norm) {
+  if (!norm) return '';
+  return norm.split(' ').map(function (t) {
+    return t.length > 3 && t.indexOf('ال') === 0 ? t.slice(2) : t;
+  }).join(' ').trim();
+}
+
+const BEIN_ALIAS_GROUPS = [
+  ['arsenal', ['أرسنال', 'ارسنال', 'arsenal']],
+  ['liverpool', ['ليفربول', 'liverpool']],
+  ['mancity', ['مانشستر سيتي', 'مان سيتي', 'manchester city', 'man city']],
+  ['manutd', ['مانشستر يونايتد', 'مان يونايتد', 'manchester united', 'man utd']],
+  ['chelsea', ['تشيلسي', 'تشلسي', 'chelsea']],
+  ['tottenham', ['توتنهام', 'توتنهام هوتسبير', 'tottenham', 'spurs']],
+  ['newcastle', ['نيوكاسل', 'newcastle', 'newcastle united']],
+  ['astonvilla', ['أستون فيلا', 'استون فيلا', 'aston villa']],
+  ['westham', ['وست هام', 'west ham', 'west ham united']],
+  ['brighton', ['برايتون', 'brighton']],
+  ['everton', ['إيفرتون', 'ايفرتون', 'everton']],
+  ['realmadrid', ['ريال مدريد', 'real madrid']],
+  ['barcelona', ['برشلونة', 'برشلونه', 'برسا', 'barcelona', 'barca']],
+  ['atleticomadrid', ['أتلتيكو مدريد', 'اتلتيكو مدريد', 'أتلتيكو', 'atletico madrid', 'atletico']],
+  ['sevilla', ['إشبيلية', 'اشبيلية', 'sevilla']],
+  ['valencia', ['فالنسيا', 'valencia']],
+  ['villarreal', ['فياريال', 'villarreal']],
+  ['realsociedad', ['ريال سوسيداد', 'سوسيداد', 'real sociedad']],
+  ['athleticbilbao', ['أتلتيك بيلباو', 'اتلتيك بيلباو', 'athletic bilbao']],
+  ['realbetis', ['ريال بيتيس', 'بيتيس', 'real betis', 'betis']],
+  ['girona', ['جيرونا', 'girona']],
+  ['celta', ['سيلتا فيغو', 'سيلتا فيجو', 'سيلتا', 'celta vigo', 'celta']],
+  ['alaves', ['ألافيس', 'الافيس', 'alaves', 'deportivo alaves']],
+  ['elche', ['إلتشي', 'التشي', 'elche']],
+  ['inter', ['إنتر ميلان', 'انتر ميلان', 'إنتر', 'انتر', 'inter milan', 'inter']],
+  ['acmilan', ['أي سي ميلان', 'اي سي ميلان', 'ميلان', 'ac milan', 'milan']],
+  ['juventus', ['يوفنتوس', 'يوفي', 'juventus', 'juve']],
+  ['napoli', ['نابولي', 'napoli']],
+  ['roma', ['روما', 'roma', 'as roma']],
+  ['lazio', ['لاتسيو', 'lazio']],
+  ['atalanta', ['أتالانتا', 'اتالانتا', 'atalanta']],
+  ['fiorentina', ['فيورنتينا', 'fiorentina']],
+  ['bayern', ['بايرن ميونخ', 'بايرن ميونيخ', 'بايرن', 'bayern', 'bayern munich']],
+  ['dortmund', ['بروسيا دورتموند', 'بوروسيا دورتموند', 'دورتموند', 'dortmund', 'borussia dortmund']],
+  ['leverkusen', ['باير ليفركوزن', 'ليفركوزن', 'leverkusen', 'bayer leverkusen']],
+  ['leipzig', ['لايبزيغ', 'لايبزيج', 'rb leipzig', 'leipzig']],
+  ['frankfurt', ['آينتراخت فرانكفورت', 'فرانكفورت', 'eintracht frankfurt', 'frankfurt']],
+  ['psg', ['باريس سان جيرمان', 'باريس', 'psg', 'paris saint germain']],
+  ['marseille', ['مارسيليا', 'marseille']],
+  ['monaco', ['موناكو', 'monaco']],
+  ['lyon', ['ليون', 'lyon']],
+  ['ajax', ['أياكس', 'اياكس', 'ajax']],
+  ['benfica', ['بنفيكا', 'benfica']],
+  ['porto', ['بورتو', 'porto']],
+  ['sportingcp', ['سبورتينغ لشبونة', 'سبورتنج لشبونة', 'sporting cp', 'sporting lisbon']],
+  ['galatasaray', ['غلطة سراي', 'جالطة سراي', 'galatasaray']],
+  ['fenerbahce', ['فنربخشة', 'فنربخشه', 'fenerbahce']],
+  ['besiktas', ['بشكتاش', 'besiktas']],
+  ['alhilal', ['الهلال', 'al hilal', 'hilal']],
+  ['alnassr', ['النصر', 'al nassr', 'nassr']],
+  ['alittihad', ['الاتحاد', 'al ittihad', 'ittihad']],
+  ['alahly', ['الأهلي', 'الاهلي', 'al ahly', 'ahly']],
+  ['zamalek', ['الزمالك', 'zamalek']],
+  ['pyramids', ['بيراميدز', 'pyramids']],
+  ['esperance', ['الترجي', 'esperance']],
+  ['wydad', ['الوداد', 'wydad']],
+  ['raja', ['الرجاء', 'raja']],
+  ['alsadd', ['السد', 'al sadd']],
+  ['alduhail', ['الدحيل', 'al duhail']],
+  ['alain', ['العين', 'al ain']],
+];
+const BEIN_ALIASES = new Map();
+BEIN_ALIAS_GROUPS.forEach(function (g) {
+  g[1].forEach(function (n) {
+    const k = beinStripAl(beinNormTeam(n));
+    if (k) BEIN_ALIASES.set(k, g[0]);
+  });
+});
+const BEIN_IGNORED_TOKENS = {
+  fc: 1, sc: 1, cf: 1, afc: 1, ac: 1, club: 1, team: 1, de: 1, del: 1, el: 1, al: 1, la: 1, le: 1,
+  'نادي': 1, 'فريق': 1, 'اتحاد': 1, 'اهلي': 1, 'سيتي': 1, 'يونايتد': 1, 'رياضي': 1, 'شباب': 1,
+};
+
+function beinJaroWinkler(s1, s2) {
+  if (s1 === s2) return 1.0;
+  if (!s1.length || !s2.length) return 0.0;
+  const maxDist = Math.max(0, Math.floor(Math.max(s1.length, s2.length) / 2) - 1);
+  const m1 = new Array(s1.length);
+  const m2 = new Array(s2.length);
+  let matches = 0;
+  for (let i = 0; i < s1.length; i++) {
+    const start = Math.max(0, i - maxDist);
+    const end = Math.min(i + maxDist + 1, s2.length);
+    for (let j = start; j < end; j++) {
+      if (m2[j]) continue;
+      if (s1[i] === s2[j]) { m1[i] = true; m2[j] = true; matches++; break; }
+    }
+  }
+  if (!matches) return 0.0;
+  let trans = 0;
+  let k = 0;
+  for (let i = 0; i < s1.length; i++) {
+    if (!m1[i]) continue;
+    while (!m2[k]) k++;
+    if (s1[i] !== s2[k]) trans++;
+    k++;
+  }
+  const jaro = (matches / s1.length + matches / s2.length + (matches - trans / 2.0) / matches) / 3.0;
+  let prefix = 0;
+  const maxP = Math.min(4, Math.min(s1.length, s2.length));
+  for (let i = 0; i < maxP; i++) {
+    if (s1[i] === s2[i]) prefix++;
+    else break;
+  }
+  return jaro + prefix * 0.1 * (1.0 - jaro);
+}
+
+function beinSameTeam(a, b) {
+  if (!a || !b) return false;
+  const na = beinNormTeam(a);
+  const nb = beinNormTeam(b);
+  if (na && na === nb) return true;
+  const aa = beinStripAl(na);
+  const ab = beinStripAl(nb);
+  if (aa && aa === ab) return true;
+  const alA = BEIN_ALIASES.get(aa) || '';
+  const alB = BEIN_ALIASES.get(ab) || '';
+  if (alA && alB && alA === alB) return true;
+  const tA = aa.split(/[\s\-_/]+/).filter(function (t) { return t.length >= 3 && !BEIN_IGNORED_TOKENS[t]; });
+  const tB = ab.split(/[\s\-_/]+/).filter(function (t) { return t.length >= 3 && !BEIN_IGNORED_TOKENS[t]; });
+  for (let i = 0; i < tA.length; i++) {
+    for (let j = 0; j < tB.length; j++) {
+      if (tA[i] === tB[j]) return true;
+      if (tA[i].length >= 4 && tB[j].length >= 4) {
+        if (tA[i].indexOf(tB[j]) >= 0 || tB[j].indexOf(tA[i]) >= 0) return true;
+        if (beinJaroWinkler(tA[i], tB[j]) >= 0.82) return true;
+      }
+    }
+  }
+  return aa.length >= 4 && ab.length >= 4 && beinJaroWinkler(aa, ab) >= 0.82;
+}
+
+function beinScoreMatch(clicked, cand) {
+  const hh = beinSameTeam(clicked.homeName, cand.homeName);
+  const aa = beinSameTeam(clicked.awayName, cand.awayName);
+  const ha = beinSameTeam(clicked.homeName, cand.awayName);
+  const ah = beinSameTeam(clicked.awayName, cand.homeName);
+  if ((hh && aa) || (ha && ah)) {
+    let sc = 1000;
+    if (clicked.startEpochMs > 0 && cand.startEpochMs > 0) {
+      sc -= Math.min(300, Math.floor(Math.abs(clicked.startEpochMs - cand.startEpochMs) / 60000));
+    }
+    return sc;
+  }
+  if (hh || aa || ha || ah) {
+    if (clicked.startEpochMs > 0 && cand.startEpochMs > 0) {
+      const dm = Math.abs(clicked.startEpochMs - cand.startEpochMs) / 60000;
+      if (dm <= 180) return 500 - Math.min(200, Math.floor(dm));
+    } else {
+      return 400;
+    }
+  }
+  return 0;
+}
+
+function beinExtractCh(raw) {
+  const n = beinNormDigits(raw).toLowerCase();
+  if (n.indexOf('bein') < 0 && n.indexOf('بي ان') < 0 && n.indexOf('بي أن') < 0 && n.indexOf('بين') < 0) return 0;
+  if (/xtra|extra|اكسترا|إكسترا|news|الاخبارية|max|ماكس|afc|nba|english|french|\ben\b|\bfr\b/.test(n)) return 0;
+  const m = n.match(/(?:bein|بي\s*ا?ن|بي\s*أن|بين)[^\d]*([1-9])(?![0-9])/);
+  if (m && m[1]) return Number(m[1]);
+  const iso = n.match(/(?:^|[^\d])([1-9])(?![0-9])/);
+  return iso && iso[1] ? Number(iso[1]) : 0;
+}
+
+function parseYallakoraWebOs(html, nowMs) {
+  const out = [];
+  const seen = new Set();
+  let pos = 0;
+  while (pos < html.length) {
+    const mi = html.indexOf('liItem', pos);
+    if (mi < 0) break;
+    const ds = html.lastIndexOf('<div', mi);
+    const dc = ds >= 0 ? html.indexOf('>', ds) : -1;
+    if (ds < 0 || mi - ds > 160 || (dc >= 0 && dc < mi)) { pos = mi + 6; continue; }
+    const nm = html.indexOf('liItem', mi + 6);
+    const ea = html.indexOf('</a>', mi);
+    const be = ea > mi && (nm < 0 || ea < nm) ? Math.min(html.length, ea + 16) : nm > mi ? nm : Math.min(html.length, mi + 2500);
+    const blk = html.slice(ds, be);
+    pos = Math.max(mi + 6, be);
+    const cm = blk.match(/class="channel[^"]*">([^<]+)<\/div>/i);
+    if (!cm) continue;
+    const chNum = beinExtractCh(cm[1]);
+    if (!chNum) continue;
+    const am = blk.match(/class="teams\s+teamA"[^>]*>[\s\S]*?<p>([^<]+)<\/p>/i);
+    const bm = blk.match(/class="teams\s+teamB"[^>]*>[\s\S]*?<p>([^<]+)<\/p>/i);
+    const homeName = cleanMatchText(am ? am[1] : '');
+    const awayName = cleanMatchText(bm ? bm[1] : '');
+    if (homeName.length < 2 || awayName.length < 2) continue;
+    const tm = blk.match(/class="time">([^<]+)<\/span>/i);
+    let startMs = 0;
+    if (tm && tm[1]) {
+      const parts = beinNormDigits(tm[1]).trim().split(/[:：]/);
+      if (parts.length === 2) {
+        const h = Number(parts[0].trim());
+        const m = Number(parts[1].trim());
+        if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+          const d = new Date(nowMs);
+          d.setUTCHours(h - 2, m, 0, 0);
+          startMs = d.getTime();
+        }
+      }
+    }
+    const key = chNum + ':' + homeName + ':' + awayName;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      homeName: homeName,
+      awayName: awayName,
+      channelNumber: chNum,
+      startEpochMs: startMs,
+      stopEpochMs: startMs > 0 ? startMs + 115 * 60000 : 0,
+      leagueName: '',
+    });
+  }
+  return out;
+}
+
+function fetchBeinRawBuf(targetUrl, timeoutMs) {
+  return rawRequest(targetUrl, { 'User-Agent': MATCHES_UA, Accept: '*/*' }, timeoutMs || 12000, 5).then(function (out) {
+    return new Promise(function (resolve, reject) {
+      if (out.res.statusCode < 200 || out.res.statusCode >= 300) return resolve(null);
+      const chunks = [];
+      out.res.on('data', function (c) { chunks.push(c); });
+      out.res.on('end', function () { resolve(Buffer.concat(chunks)); });
+      out.res.on('error', reject);
+    });
+  }).catch(function () { return null; });
+}
+
+function fetchBeinScheduleWebOs(nowMs) {
+  return fetchBeinRawBuf(BEIN_YK_URL, 12000).then(function (buf) {
+    if (buf) {
+      const entries = parseYallakoraWebOs(buf.toString('utf8'), nowMs);
+      if (entries.length > 0) return entries;
+    }
+    let chain = Promise.resolve([]);
+    BEIN_EPG_URLS.forEach(function (epgUrl) {
+      chain = chain.then(function (acc) {
+        if (acc.length > 0) return acc;
+        return fetchBeinRawBuf(epgUrl, 14000).then(function (gz) {
+          if (!gz) return [];
+          try {
+            const xml = zlib.gunzipSync(gz).toString('utf8');
+            const chMap = new Map();
+            const chRe = /<channel\b[^>]*id="([^"]+)"[^>]*>([\s\S]*?)<\/channel>/gi;
+            let m;
+            while ((m = chRe.exec(xml)) !== null) {
+              const id = m[1];
+              const body = m[2];
+              if (id.toLowerCase().indexOf('bein') < 0) continue;
+              const low = (id + ' ' + body).toLowerCase();
+              if (/xtra|extra|news|afc|nba|_en|\.en|english|_fr|\.fr|french|_tr|\.tr|turk/.test(low)) continue;
+              if (id.toLowerCase().indexOf('_ar') < 0 && !/[\u0600-\u06ff]/.test(body)) continue;
+              const cn = beinExtractCh(id) || beinExtractCh(cleanMatchText(body));
+              if (cn >= 1 && cn <= 9) chMap.set(id, cn);
+            }
+            const entries = [];
+            const seen = new Set();
+            const pRe = /<programme\b([^>]*)>([\s\S]*?)<\/programme>/gi;
+            while ((m = pRe.exec(xml)) !== null) {
+              const attrs = m[1];
+              const cm = attrs.match(/channel="([^"]+)"/i);
+              const chNum = cm ? chMap.get(cm[1]) : 0;
+              if (!chNum) continue;
+              const tm = m[2].match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+              const title = cleanMatchText(tm ? tm[1] : '');
+              if (/إعادة|تسجيل|ملخص|replay|rerun|highlights/i.test(title)) continue;
+              const parts = title.split(/\s+(?:ضد|أمام|امام|vs\.?|v\.?|x)\s+|\s*×\s*/i);
+              if (parts.length < 2) continue;
+              const h = parts[0].trim();
+              const a = parts[1].trim();
+              if (h.length < 2 || a.length < 2) continue;
+              const k = chNum + ':' + h + ':' + a;
+              if (seen.has(k)) continue;
+              seen.add(k);
+              entries.push({ homeName: h, awayName: a, channelNumber: chNum, startEpochMs: nowMs, stopEpochMs: nowMs + 115 * 60000, rawTitle: title });
+            }
+            return entries;
+          } catch (_e) {
+            return [];
+          }
+        });
+      });
+    });
+    return chain;
+  });
+}
+
+function getBeinScheduleWebOs(forceRefresh) {
+  const nowMs = Date.now();
+  const expired = !beinCachedEntries.length || !beinCachedFetchedAt || (beinCachedExpiresAt > 0 && nowMs >= beinCachedExpiresAt) || (nowMs - beinCachedFetchedAt >= BEIN_CACHE_TTL_MS);
+  if (!forceRefresh && !expired) {
+    return Promise.resolve({ entries: beinCachedEntries, fetchedAt: beinCachedFetchedAt, expiresAt: beinCachedExpiresAt });
+  }
+  if (!beinInflight) {
+    beinInflight = fetchBeinScheduleWebOs(nowMs).then(function (entries) {
+      if (entries.length > 0) {
+        beinCachedEntries = entries;
+        beinCachedFetchedAt = Date.now();
+        const exp = new Date(beinCachedFetchedAt);
+        exp.setHours(3, 0, 0, 0);
+        if (exp.getTime() <= beinCachedFetchedAt) exp.setDate(exp.getDate() + 1);
+        beinCachedExpiresAt = exp.getTime();
+      }
+      beinInflight = null;
+      return beinCachedEntries;
+    }, function () {
+      beinInflight = null;
+      return beinCachedEntries;
+    });
+  }
+  return beinInflight.then(function (entries) {
+    return { entries: entries, fetchedAt: beinCachedFetchedAt, expiresAt: beinCachedExpiresAt };
+  });
+}
+
+function annotateBeinMatchesWebOs(matches) {
+  if (!matches || !matches.length) return Promise.resolve(matches || []);
+  return getBeinScheduleWebOs(false).then(function (data) {
+    const entries = data.entries || [];
+    if (!entries.length) return matches;
+    return matches.map(function (m) {
+      let bestCh = 0;
+      let bestScore = -1;
+      for (let i = 0; i < entries.length; i++) {
+        const sc = beinScoreMatch(m, entries[i]);
+        if (sc > bestScore && sc >= 200) { bestScore = sc; bestCh = entries[i].channelNumber; }
+      }
+      if (!bestCh) return m;
+      return Object.assign({}, m, { beinChannelNumber: bestCh, channelLabel: 'beIN SPORTS ' + bestCh });
+    });
+  });
+}
+
 // Periodically expire idle sessions
 setInterval(function () {
   const now = Date.now();
@@ -1596,12 +1995,58 @@ setInterval(function () {
 try {
   const Service = require('webos-service');
   const service = new Service('com.zentv.webos.service');
+  const activeSubscriptions = new Map();
+
+  // Keep proxy service alive across playback sessions (prevent webos-service 5s idle exit)
+  try {
+    if (service.activityManager) {
+      service.activityManager.idleTimeout = 86400;
+      if (typeof service.activityManager.create === 'function') {
+        service.activityManager.create(
+          {
+            name: 'com.zentv.webos.service.keepAlive',
+            persist: true,
+            explicit: true,
+            iconic: false,
+          },
+          function () {}
+        );
+      }
+    }
+  } catch (_actErr) {
+    // Safe fallback: active subscription on 'start' also keeps service alive
+  }
+
   service.register('start', function (message) {
-    startProxyServer();
-    message.respond({ ok: true, port: PROXY_PORT });
+    if (message.isSubscription) {
+      const subId = crypto.randomBytes(8).toString('hex');
+      activeSubscriptions.set(subId, message);
+      if (typeof message.on === 'function') {
+        message.on('cancel', function () {
+          activeSubscriptions.delete(subId);
+        });
+      }
+      if (typeof message.cancel === 'function') {
+        message.cancel(function () {
+          activeSubscriptions.delete(subId);
+        });
+      }
+    }
+
+    startProxyServer(function () {
+      message.respond({ returnValue: true, ok: true, port: PROXY_PORT });
+    });
   });
+
   service.register('health', function (message) {
-    message.respond({ ok: true, port: PROXY_PORT, activeSessions: sessions.size + matchSessions.size });
+    startProxyServer(function () {
+      message.respond({
+        returnValue: true,
+        ok: true,
+        port: PROXY_PORT,
+        activeSessions: sessions.size + matchSessions.size,
+      });
+    });
   });
 } catch (_err) {
   // Standalone Node execution fallback (for local testing)

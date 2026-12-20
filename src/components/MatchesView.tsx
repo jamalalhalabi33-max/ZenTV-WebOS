@@ -1,7 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, RefreshCw, Server, X } from 'lucide-react';
-import type { AppSettings, MatchServer, PlayerEngine, SportMatch, VideoFitMode } from '../types';
-import { destroyMatchSession, fetchMatches, getMatchLogoUrl, resolveMatchStreams } from '../lib/api';
+import type {
+  AppSettings,
+  FavoriteCategory,
+  MatchServer,
+  PlayerEngine,
+  SportMatch,
+  StalkerMediaItem,
+  StalkerPortal,
+} from '../types';
+import {
+  destroyMatchSession,
+  fetchBeinSchedule,
+  fetchMatches,
+  getMatchLogoUrl,
+  resolveMatchStreams,
+} from '../lib/api';
+import { findBeinChannelInSchedule } from '../lib/beinMatcher';
+import { resolveBeinChannelTarget } from '../lib/beinResolver';
 import { isBackEvent, recallFocus, rememberFocus, waitAndFocus } from '../lib/dpad';
 import { filterAndRank } from '../lib/searchMatcher';
 import { MatchesIcon } from './MatchesIcon';
@@ -62,13 +78,13 @@ const TeamLogoSlot: React.FC<TeamLogoSlotProps> = ({ logoUrl, teamName, ended })
           alt={teamName}
           onError={() => setFailed(true)}
           draggable={false}
-          className={`h-24 w-24 select-none object-contain p-1 ${
+          className={`h-16 w-16 select-none object-contain p-1 sm:h-24 sm:w-24 ${
             ended ? 'opacity-45 grayscale-[55%] brightness-75' : 'opacity-100'
           }`}
         />
       ) : (
         <div
-          className={`flex h-24 w-24 flex-col items-center justify-center gap-1.5 text-center ${
+          className={`flex h-16 w-16 flex-col items-center justify-center gap-1.5 text-center sm:h-24 sm:w-24 ${
             ended ? 'opacity-45' : 'opacity-90'
           }`}
         >
@@ -87,8 +103,14 @@ const TeamLogoSlot: React.FC<TeamLogoSlotProps> = ({ logoUrl, teamName, ended })
 interface MatchesViewProps {
   searchQuery: string;
   settings: AppSettings;
+  portals: StalkerPortal[];
+  favoriteCategories: FavoriteCategory[];
+  onPlayStalkerChannel: (
+    portal: StalkerPortal,
+    item: StalkerMediaItem,
+    playlist: StalkerMediaItem[]
+  ) => void;
   onSwitchEngine: (engine: PlayerEngine) => void;
-  onSwitchFit: (fit: VideoFitMode) => void;
   onNotify: (msg: string) => void;
   onModalActiveChange?: (active: boolean) => void;
 }
@@ -96,8 +118,10 @@ interface MatchesViewProps {
 export const MatchesView: React.FC<MatchesViewProps> = ({
   searchQuery,
   settings,
+  portals,
+  favoriteCategories,
+  onPlayStalkerChannel,
   onSwitchEngine,
-  onSwitchFit,
   onNotify,
   onModalActiveChange,
 }) => {
@@ -136,7 +160,7 @@ export const MatchesView: React.FC<MatchesViewProps> = ({
     if (!isSilent && !hasLoadedRef.current) setLoading(true);
     if (isSilent) setRefreshing(true);
     try {
-      const data = await fetchMatches();
+      const data = await fetchMatches(settings.matchSourceMode || 'default');
       if (!mountedRef.current) return;
       setMatches((prev) => preserveKnownKickoffTimes(data.matches || [], prev));
       setNowMs(Date.now());
@@ -153,7 +177,7 @@ export const MatchesView: React.FC<MatchesViewProps> = ({
         setRefreshing(false);
       }
     }
-  }, []);
+  }, [settings.matchSourceMode]);
 
   // Fetch immediately on mount and poll every 60 seconds
   useEffect(() => {
@@ -200,11 +224,8 @@ export const MatchesView: React.FC<MatchesViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [sourcePicker]);
 
-  const handleOpenMatch = useCallback(
+  const launchDefaultMatch = useCallback(
     async (match: SportMatch) => {
-      if (resolvingId) return;
-      rememberFocus('matches', `match:${match.id}`);
-      setResolvingId(match.id);
       try {
         const res = await resolveMatchStreams({
           watchUrl: match.watchUrl,
@@ -245,11 +266,57 @@ export const MatchesView: React.FC<MatchesViewProps> = ({
         }
       } catch (err) {
         onNotify(err instanceof Error ? err.message : 'Connection failed');
+      }
+    },
+    [onNotify]
+  );
+
+  const handleOpenMatch = useCallback(
+    async (match: SportMatch) => {
+      if (resolvingId) return;
+      rememberFocus('matches', `match:${match.id}`);
+      setResolvingId(match.id);
+      try {
+        if (settings.matchSourceMode === 'bein_ar' && settings.beinFavoriteCategoryId) {
+          try {
+            let chNum: number | null =
+              match.beinChannelNumber && match.beinChannelNumber >= 1 && match.beinChannelNumber <= 9
+                ? match.beinChannelNumber
+                : null;
+            if (!chNum) {
+              const scheduleData = await fetchBeinSchedule(false);
+              chNum = findBeinChannelInSchedule(match, scheduleData.entries || []);
+            }
+            if (chNum && chNum >= 1 && chNum <= 9) {
+              const target = await resolveBeinChannelTarget({
+                selectedCategoryId: settings.beinFavoriteCategoryId,
+                channelNumber: chNum,
+                favoriteCategories,
+                portals,
+              });
+              if (target && mountedRef.current) {
+                onPlayStalkerChannel(target.portal, target.item, target.playlist);
+                return;
+              }
+            }
+          } catch {
+            // Fall back seamlessly to default match source
+          }
+        }
+        await launchDefaultMatch(match);
       } finally {
         if (mountedRef.current) setResolvingId(null);
       }
     },
-    [resolvingId, onNotify]
+    [
+      resolvingId,
+      settings.matchSourceMode,
+      settings.beinFavoriteCategoryId,
+      favoriteCategories,
+      portals,
+      onPlayStalkerChannel,
+      launchDefaultMatch,
+    ]
   );
 
   const filteredMatches = useMemo(
@@ -316,7 +383,7 @@ export const MatchesView: React.FC<MatchesViewProps> = ({
           <p className="text-base font-semibold text-[#F4F1EA]">No matches</p>
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <div className="grid grid-cols-2 gap-3 sm:gap-4">
           {filteredMatches.map((match, idx) => {
             const live = isMatchLiveNow(match, nowMs);
             const ended = match.status === 'finished';
@@ -349,11 +416,11 @@ export const MatchesView: React.FC<MatchesViewProps> = ({
                     onNotify(match.localTimeText || 'TBD');
                   }
                 }}
-                className={`relative flex min-h-[144px] w-full items-center justify-between gap-2 rounded-[14px] px-4 py-3 text-center transition-colors ${cardClass}`}
+                className={`relative flex min-h-[120px] w-full items-center justify-between gap-1.5 rounded-[14px] px-2.5 py-3 text-center transition-colors sm:min-h-[144px] sm:gap-2 sm:px-4 ${cardClass}`}
               >
                 <TeamLogoSlot logoUrl={match.homeLogo} teamName={match.homeName} ended={ended} />
 
-                <div className="flex w-20 shrink-0 flex-col items-center justify-center">
+                <div className="flex w-14 shrink-0 flex-col items-center justify-center sm:w-20">
                   {isResolving ? (
                     <Loader2 className="h-6 w-6 animate-spin text-[#D4AF37]" />
                   ) : live ? (
@@ -379,6 +446,14 @@ export const MatchesView: React.FC<MatchesViewProps> = ({
                       </span>
                     </>
                   )}
+                  {settings.matchSourceMode === 'bein_ar' &&
+                    match.beinChannelNumber &&
+                    match.beinChannelNumber >= 1 &&
+                    match.beinChannelNumber <= 9 && (
+                      <span className="mt-1 text-[10px] font-bold tracking-wide text-[#D4AF37]">
+                        beIN {match.beinChannelNumber}
+                      </span>
+                    )}
                 </div>
 
                 <TeamLogoSlot logoUrl={match.awayLogo} teamName={match.awayName} ended={ended} />
@@ -461,7 +536,6 @@ export const MatchesView: React.FC<MatchesViewProps> = ({
           embedReferer={activePlayback.embedReferer}
           settings={settings}
           onSwitchEngine={onSwitchEngine}
-          onSwitchFit={onSwitchFit}
           onClose={closePlayer}
         />
       )}

@@ -1,5 +1,7 @@
 import type {
   AppSettings,
+  BeinScheduleEntry,
+  MatchSourceMode,
   MatchStreamResult,
   ResolvedStreamInfo,
   SportMatch,
@@ -11,15 +13,43 @@ import type {
 import { isWebOsRuntime } from './storage';
 
 const WEBOS_SERVICE_URI = 'luna://com.zentv.webos.service';
+const WEBOS_PROXY_BASE = 'http://127.0.0.1:17788';
 let webOsServiceStarted = false;
+let webOsBootPromise: Promise<boolean> | null = null;
+
+interface PalmBridgeInstance {
+  onservicecallback: ((msg: string) => void) | null;
+  call: (uri: string, payload: string) => void;
+  cancel?: () => void;
+}
+
+declare global {
+  interface Window {
+    __zentvLunaBridge?: PalmBridgeInstance | null;
+    __zentvLunaSub?: { cancel?: () => void } | null;
+  }
+}
 
 export function getApiBase(): string {
-  if (isWebOsRuntime()) return 'http://127.0.0.1:17788';
+  if (isWebOsRuntime()) return WEBOS_PROXY_BASE;
   return '';
 }
 
-export function ensureWebOsProxyService(): Promise<boolean> {
-  if (!isWebOsRuntime() || webOsServiceStarted) return Promise.resolve(webOsServiceStarted);
+async function waitForLocalProxyHealth(timeoutMs = 1800): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${WEBOS_PROXY_BASE}/api/health`, { method: 'GET', cache: 'no-store' });
+      if (res.ok) return true;
+    } catch {
+      // Wait for local HTTP listener to finish binding
+    }
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  return false;
+}
+
+function invokeLunaStart(): Promise<boolean> {
   const w = window as unknown as {
     webOS?: {
       service?: {
@@ -31,37 +61,131 @@ export function ensureWebOsProxyService(): Promise<boolean> {
             onSuccess?: (res: unknown) => void;
             onFailure?: (err: unknown) => void;
           }
-        ) => void;
+        ) => { cancel?: () => void } | void;
       };
     };
+    PalmServiceBridge?: new () => PalmBridgeInstance;
   };
-  if (!w.webOS?.service?.request) return Promise.resolve(false);
 
-  return new Promise((resolve) => {
-    try {
-      w.webOS!.service!.request(WEBOS_SERVICE_URI, {
-        method: 'start',
-        parameters: { subscribe: false },
-        onSuccess: () => {
-          webOsServiceStarted = true;
-          resolve(true);
-        },
-        onFailure: () => {
-          resolve(false);
-        },
-      });
-    } catch {
-      resolve(false);
-    }
-  });
+  if (w.webOS?.service?.request) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+      const timer = window.setTimeout(() => done(false), 3000);
+      try {
+        const sub = w.webOS!.service!.request(WEBOS_SERVICE_URI, {
+          method: 'start',
+          parameters: { subscribe: true },
+          onSuccess: () => {
+            window.clearTimeout(timer);
+            done(true);
+          },
+          onFailure: () => {
+            window.clearTimeout(timer);
+            done(false);
+          },
+        });
+        if (sub && typeof sub === 'object') {
+          window.__zentvLunaSub = sub;
+        }
+      } catch {
+        window.clearTimeout(timer);
+        done(false);
+      }
+    });
+  }
+
+  if (typeof w.PalmServiceBridge === 'function') {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+      const timer = window.setTimeout(() => done(false), 3000);
+      try {
+        try {
+          window.__zentvLunaBridge?.cancel?.();
+        } catch {
+          // Ignore prior bridge cleanup errors
+        }
+        const bridge = new w.PalmServiceBridge!();
+        window.__zentvLunaBridge = bridge;
+        bridge.onservicecallback = (msg: string) => {
+          window.clearTimeout(timer);
+          try {
+            const parsed = JSON.parse(msg) as { returnValue?: boolean; ok?: boolean };
+            if (parsed.returnValue === false) {
+              done(false);
+              return;
+            }
+          } catch {
+            // Treat non-error callback as started and confirm via health check
+          }
+          done(true);
+        };
+        bridge.call(`${WEBOS_SERVICE_URI}/start`, JSON.stringify({ subscribe: true }));
+      } catch {
+        window.clearTimeout(timer);
+        done(false);
+      }
+    });
+  }
+
+  return Promise.resolve(false);
 }
 
-async function apiPost<T>(path: string, body: Record<string, unknown>): Promise<T> {
+export function ensureWebOsProxyService(forceRestart = false): Promise<boolean> {
+  if (!isWebOsRuntime()) return Promise.resolve(false);
+  if (webOsServiceStarted && !forceRestart) return Promise.resolve(true);
+  if (webOsBootPromise && !forceRestart) return webOsBootPromise;
+
+  webOsBootPromise = (async () => {
+    // Fast-path: already listening (e.g. hot reload or existing service instance)
+    if (!forceRestart && (await waitForLocalProxyHealth(250))) {
+      webOsServiceStarted = true;
+      return true;
+    }
+
+    const launched = await invokeLunaStart();
+    if (!launched) {
+      webOsServiceStarted = await waitForLocalProxyHealth(600);
+      return webOsServiceStarted;
+    }
+
+    const healthy = await waitForLocalProxyHealth(2000);
+    webOsServiceStarted = healthy;
+    return healthy;
+  })().finally(() => {
+    webOsBootPromise = null;
+  });
+
+  return webOsBootPromise;
+}
+
+async function fetchWithWebOsRecovery(input: string, init: RequestInit): Promise<Response> {
   if (isWebOsRuntime()) {
     await ensureWebOsProxyService();
   }
+  try {
+    return await fetch(input, init);
+  } catch (err) {
+    if (!isWebOsRuntime()) throw err;
+    webOsServiceStarted = false;
+    const recovered = await ensureWebOsProxyService(true);
+    if (!recovered) throw err;
+    return await fetch(input, init);
+  }
+}
+
+async function apiPost<T>(path: string, body: Record<string, unknown>): Promise<T> {
   const base = getApiBase();
-  const res = await fetch(`${base}${path}`, {
+  const res = await fetchWithWebOsRecovery(`${base}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -74,11 +198,11 @@ async function apiPost<T>(path: string, body: Record<string, unknown>): Promise<
 }
 
 async function apiGet<T>(path: string): Promise<T> {
-  if (isWebOsRuntime()) {
-    await ensureWebOsProxyService();
-  }
   const base = getApiBase();
-  const res = await fetch(`${base}${path}`, { method: 'GET', cache: 'no-store' });
+  const res = await fetchWithWebOsRecovery(`${base}${path}`, {
+    method: 'GET',
+    cache: 'no-store',
+  });
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
     throw new Error(String(data.error || `Request failed (${res.status})`));
@@ -162,8 +286,18 @@ export function getProxiedImageUrl(
   return `${base}/api/stalker/image?url=${encodeURIComponent(rawUrl)}&mac=${mac}`;
 }
 
-export async function fetchMatches(): Promise<{ matches: SportMatch[]; fetchedAt: number }> {
-  return apiGet('/api/matches');
+export async function fetchMatches(
+  mode: MatchSourceMode = 'default'
+): Promise<{ matches: SportMatch[]; fetchedAt: number }> {
+  const qs = mode === 'bein_ar' ? '?mode=bein_ar' : '';
+  return apiGet(`/api/matches${qs}`);
+}
+
+export async function fetchBeinSchedule(
+  forceRefresh = false
+): Promise<{ entries: BeinScheduleEntry[]; fetchedAt: number; expiresAt: number }> {
+  const qs = forceRefresh ? '?refresh=1' : '';
+  return apiGet(`/api/matches/bein-schedule${qs}`);
 }
 
 export async function resolveMatchStreams(params: {
@@ -207,18 +341,3 @@ export function getMatchLogoUrl(rawUrl: string | null | undefined): string | nul
   return `${base}/api/matches/image?url=${encodeURIComponent(rawUrl)}`;
 }
 
-export function getSanitizedMatchEmbedUrl(
-  embedUrl: string | null | undefined,
-  embedReferer?: string | null
-): string | null {
-  if (!embedUrl) return null;
-  try {
-    const parsed = new URL(embedUrl);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-  } catch {
-    return null;
-  }
-  const base = getApiBase();
-  const refParam = embedReferer ? `&ref=${encodeURIComponent(embedReferer)}` : '';
-  return `${base}/api/matches/embed?url=${encodeURIComponent(embedUrl)}${refParam}`;
-}

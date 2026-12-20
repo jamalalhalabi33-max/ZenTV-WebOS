@@ -6,7 +6,7 @@ export type StbModel = 'MAG420' | 'MAG424' | 'MAG322' | 'MAG254' | 'MAG250';
 
 export type PlayerEngine = 'web' | 'lg-hardware';
 
-export type VideoFitMode = 'contain' | 'fill' | 'cover';
+export type MatchSourceMode = 'default' | 'bein_ar';
 
 export interface StbDeviceProfileInfo {
   model: StbModel;
@@ -151,7 +151,9 @@ export interface AppSettings {
   playerEngine: PlayerEngine;
   stalkerhekEnabled: boolean;
   hlsModeEnabled: boolean;
-  videoFit: VideoFitMode;
+  matchSourceMode: MatchSourceMode;
+  beinFavoriteCategoryId: string;
+  beinFavoriteCategoryName: string;
 }
 
 export interface ResolvedStreamInfo {
@@ -183,6 +185,17 @@ export interface SportMatch {
   status: MatchStatus;
   watchUrl: string;
   channelLabel?: string;
+  beinChannelNumber?: number | null;
+  leagueName?: string;
+}
+
+export interface BeinScheduleEntry {
+  homeName: string;
+  awayName: string;
+  channelNumber: number;
+  startEpochMs: number;
+  stopEpochMs: number;
+  rawTitle?: string;
   leagueName?: string;
 }
 

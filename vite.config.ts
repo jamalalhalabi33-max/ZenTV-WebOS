@@ -7,15 +7,22 @@ import {defineConfig} from 'vite';
 export default defineConfig(() => {
   return {
     base: './',
+    build: {
+      target: 'chrome60',
+      rollupOptions: {
+        output: {
+          format: 'iife' as const,
+          inlineDynamicImports: true,
+        },
+      },
+    },
     plugins: [
       react(),
       tailwindcss(),
-      // Copies src/assets into dist/ so root-relative URLs like
-      // "/src/assets/images/..." (e.g. generate_image output) still resolve
-      // in production builds. Do not remove.
+      // Copies src/assets into dist/ and rewrites dist/index.html for LG webOS file:// compatibility
       {
-        name: 'copy-unbundled-src-assets',
-        apply: 'build',
+        name: 'webos-file-protocol-bundle',
+        apply: 'build' as const,
         closeBundle(error?: Error): void {
           if (error) {
             return;
@@ -25,6 +32,21 @@ export default defineConfig(() => {
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+          }
+          const distHtml = path.join(distDir, 'index.html');
+          if (fs.existsSync(distHtml)) {
+            let html = fs.readFileSync(distHtml, 'utf8');
+            const scriptMatch = html.match(/<script\b[^>]*\bsrc="([^"]+)"[^>]*><\/script>/i);
+            if (scriptMatch) {
+              const srcAttr = scriptMatch[1];
+              html = html.replace(scriptMatch[0], '');
+              html = html.replace(
+                /<div id="root"><\/div>/i,
+                `<div id="root"></div>\n    <script defer src="${srcAttr}"></script>`
+              );
+            }
+            html = html.replace(/\s+crossorigin(?:="[^"]*")?/gi, '');
+            fs.writeFileSync(distHtml, html, 'utf8');
           }
         },
       },

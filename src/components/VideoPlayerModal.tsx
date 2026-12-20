@@ -7,7 +7,6 @@ import {
   Cpu,
   Globe,
   Loader2,
-  Maximize2,
   Pause,
   Play,
   RefreshCw,
@@ -22,7 +21,6 @@ import type {
   ResolvedStreamInfo,
   StalkerMediaItem,
   StalkerPortal,
-  VideoFitMode,
 } from '../types';
 import { destroyProxySession, resolveStream } from '../lib/api';
 import { focusFirstInScope, isBackEvent, WEBOS_KEYCODES } from '../lib/dpad';
@@ -35,7 +33,6 @@ interface VideoPlayerModalProps {
   onUpdatePortal: (portal: StalkerPortal) => void;
   onSwitchItem: (item: StalkerMediaItem) => void;
   onSwitchEngine: (engine: PlayerEngine) => void;
-  onSwitchFit: (fit: VideoFitMode) => void;
   onClose: () => void;
 }
 
@@ -56,7 +53,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   onUpdatePortal,
   onSwitchItem,
   onSwitchEngine,
-  onSwitchFit,
   onClose,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -64,9 +60,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const hlsRef = useRef<Hls | null>(null);
   const hideTimerRef = useRef<number | null>(null);
   const activeSessionRef = useRef<string | undefined>(undefined);
+  const hasAttachedStreamRef = useRef(false);
 
   const [activeEngine, setActiveEngine] = useState<PlayerEngine>(settings.playerEngine);
-  const [videoFit, setVideoFit] = useState<VideoFitMode>(settings.videoFit || 'contain');
   const [streamInfo, setStreamInfo] = useState<ResolvedStreamInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [buffering, setBuffering] = useState(false);
@@ -93,6 +89,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   }, []);
 
   const cleanupPlayback = useCallback(async () => {
+    hasAttachedStreamRef.current = false;
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
@@ -111,14 +108,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     }
   }, []);
 
-  // Sync engine & scaling toggles from Settings if updated
+  // Sync engine toggle from Settings if updated
   useEffect(() => {
     setActiveEngine(settings.playerEngine);
   }, [settings.playerEngine]);
-
-  useEffect(() => {
-    setVideoFit(settings.videoFit || 'contain');
-  }, [settings.videoFit]);
 
   // Resolve stream link through StalkerHek / HLS Mode backend
   useEffect(() => {
@@ -176,13 +169,16 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
+      hasAttachedStreamRef.current = false;
       while (video.firstChild) video.removeChild(video.firstChild);
       video.removeAttribute('src');
 
       setError(null);
       setBuffering(true);
+      hasAttachedStreamRef.current = true;
 
       const url = streamInfo.playUrl;
+      const upstreamLower = (streamInfo.upstreamUrl || url).split('?')[0].toLowerCase();
       const isHls = streamInfo.streamKind === 'hls' || /\.m3u8?(\?|$)/i.test(url);
 
       const tryAutoplayVideo = (isLgHw: boolean) => {
@@ -211,10 +207,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               .catch(() => {
                 if (cancelled) return;
                 setLoading(false);
+                setBuffering(false);
                 if (isLgHw && isHls && !video.canPlayType('application/vnd.apple.mpegurl')) {
                   setError('Switch to Web Player.');
                 } else if (!isLgHw) {
                   setError('Enable HLS mode or switch to LG Hardware.');
+                } else {
+                  setError('Could not start stream on LG Hardware. Try Web Player.');
                 }
               });
           });
@@ -223,27 +222,61 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       if (activeEngine === 'lg-hardware') {
         // LG webOS Hardware Media Pipeline via native <video> + mediaOption JSON hint
         const mediaOption = encodeURIComponent(
-          JSON.stringify({
-            option: {
-              adaptiveStreaming: {
-                audioOnly: false,
-                seamlessPlay: true,
-              },
-              transmission: {
-                playTime: { start: 0 },
-              },
-            },
-          })
+          JSON.stringify(
+            isHls
+              ? {
+                  mediaTransportType: 'HLS',
+                  option: {
+                    adaptiveStreaming: {
+                      audioOnly: false,
+                      seamlessPlay: true,
+                    },
+                    transmission: {
+                      playTime: { start: 0 },
+                    },
+                  },
+                }
+              : streamInfo.streamKind === 'mpegts'
+                ? {
+                    mediaTransportType: 'PLEX',
+                    option: {
+                      transmission: {
+                        playTime: { start: 0 },
+                      },
+                    },
+                  }
+                : {
+                    option: {
+                      transmission: {
+                        playTime: { start: 0 },
+                      },
+                    },
+                  }
+          )
         );
+        const fileMime = upstreamLower.endsWith('.mkv')
+          ? 'video/x-matroska'
+          : upstreamLower.endsWith('.webm')
+            ? 'video/webm'
+            : upstreamLower.endsWith('.avi')
+              ? 'video/x-msvideo'
+              : 'video/mp4';
         const mimeType = isHls
           ? `application/vnd.apple.mpegurl;mediaOption=${mediaOption}`
           : streamInfo.streamKind === 'mpegts'
             ? `video/mp2t;mediaOption=${mediaOption}`
-            : 'video/mp4';
+            : fileMime;
 
         const sourceEl = document.createElement('source');
         sourceEl.src = url;
         sourceEl.type = mimeType;
+        sourceEl.addEventListener('error', () => {
+          if (!cancelled && hasAttachedStreamRef.current) {
+            setLoading(false);
+            setBuffering(false);
+            setError('Could not load stream in LG Hardware player. Try Web Player.');
+          }
+        });
         video.appendChild(sourceEl);
         video.load();
         tryAutoplayVideo(true);
@@ -402,24 +435,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     scheduleHideControls();
   };
 
-  const handleFitCycle = () => {
-    const order: VideoFitMode[] = ['contain', 'fill', 'cover'];
-    const next = order[(order.indexOf(videoFit) + 1) % order.length];
-    setVideoFit(next);
-    onSwitchFit(next);
-    scheduleHideControls();
-  };
-
-  const fitClass =
-    videoFit === 'fill'
-      ? 'object-fill'
-      : videoFit === 'cover'
-        ? 'object-cover'
-        : 'object-contain';
-
-  const fitLabel =
-    videoFit === 'fill' ? 'Fill' : videoFit === 'cover' ? 'Zoom' : 'Fit';
-
   const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
 
   return (
@@ -441,7 +456,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         ref={videoRef}
         playsInline
         autoPlay
-        className={`fixed inset-0 h-screen w-screen bg-black ${fitClass}`}
+        className="fixed inset-0 h-screen w-screen bg-black object-contain"
         onPlay={() => {
           setIsPlaying(true);
           setBuffering(false);
@@ -456,9 +471,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
         onDurationChange={(e) => setDuration(e.currentTarget.duration || 0)}
         onError={() => {
-          if (!loading) {
-            setError('Could not play this stream with the active player engine.');
+          if (hasAttachedStreamRef.current) {
+            setLoading(false);
             setBuffering(false);
+            setError('Could not play this stream with the active player engine.');
           }
         }}
       />
@@ -544,16 +560,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         </div>
 
         <div className="flex items-center gap-3">
-          <button
-            type="button"
-            data-focusable="true"
-            data-focus-scale="subtle"
-            onClick={handleFitCycle}
-            className="flex items-center gap-2 rounded-xl border border-[#2C2C2C] bg-[#191714]/85 px-4 py-2.5 text-sm font-medium text-[#F4F1EA]"
-          >
-            <Maximize2 className="h-4 w-4 text-[#D4AF37]" />
-            <span>{fitLabel}</span>
-          </button>
           <button
             type="button"
             data-focusable="true"

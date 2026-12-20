@@ -5,7 +5,6 @@ import {
   Cpu,
   Globe,
   Loader2,
-  Maximize2,
   Pause,
   Play,
   RefreshCw,
@@ -18,9 +17,8 @@ import type {
   MatchServer,
   PlayerEngine,
   SportMatch,
-  VideoFitMode,
 } from '../types';
-import { destroyMatchSession, getSanitizedMatchEmbedUrl } from '../lib/api';
+import { destroyMatchSession } from '../lib/api';
 import { focusFirstInScope, isBackEvent, WEBOS_KEYCODES } from '../lib/dpad';
 
 interface MatchPlayerModalProps {
@@ -32,7 +30,6 @@ interface MatchPlayerModalProps {
   embedReferer?: string | null;
   settings: AppSettings;
   onSwitchEngine: (engine: PlayerEngine) => void;
-  onSwitchFit: (fit: VideoFitMode) => void;
   onClose: () => void;
 }
 
@@ -52,10 +49,8 @@ export const MatchPlayerModal: React.FC<MatchPlayerModalProps> = ({
   servers,
   initialServerIndex = 0,
   embedUrl,
-  embedReferer,
   settings,
   onSwitchEngine,
-  onSwitchFit,
   onClose,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -68,7 +63,6 @@ export const MatchPlayerModal: React.FC<MatchPlayerModalProps> = ({
   );
   const [mirrorIdx, setMirrorIdx] = useState(0);
   const [activeEngine, setActiveEngine] = useState<PlayerEngine>(settings.playerEngine);
-  const [videoFit, setVideoFit] = useState<VideoFitMode>(settings.videoFit || 'contain');
   const [loading, setLoading] = useState(servers.length > 0);
   const [buffering, setBuffering] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -79,9 +73,7 @@ export const MatchPlayerModal: React.FC<MatchPlayerModalProps> = ({
   const [attemptSeq, setAttemptSeq] = useState(0);
 
   const activeServer = servers[serverIdx] || null;
-  const safeEmbedUrl = isSafeHttpUrl(embedUrl)
-    ? getSanitizedMatchEmbedUrl(embedUrl, embedReferer)
-    : null;
+  const safeEmbedUrl = isSafeHttpUrl(embedUrl) ? embedUrl : null;
   const useEmbedOnly = !activeServer && Boolean(safeEmbedUrl);
 
   const scheduleHideControls = useCallback(() => {
@@ -90,7 +82,7 @@ export const MatchPlayerModal: React.FC<MatchPlayerModalProps> = ({
     hideTimerRef.current = window.setTimeout(() => {
       setControlsVisible(false);
       setServerMenuOpen(false);
-    }, 2000);
+    }, 2500);
   }, []);
 
   const destroyPlayback = useCallback(() => {
@@ -316,22 +308,6 @@ export const MatchPlayerModal: React.FC<MatchPlayerModalProps> = ({
     scheduleHideControls();
   };
 
-  const handleFitCycle = () => {
-    const order: VideoFitMode[] = ['contain', 'fill', 'cover'];
-    const next = order[(order.indexOf(videoFit) + 1) % order.length];
-    setVideoFit(next);
-    onSwitchFit(next);
-    scheduleHideControls();
-  };
-
-  const fitClass =
-    videoFit === 'fill'
-      ? 'object-fill'
-      : videoFit === 'cover'
-        ? 'object-cover'
-        : 'object-contain';
-
-  const fitLabel = videoFit === 'fill' ? 'Fill' : videoFit === 'cover' ? 'Zoom' : 'Fit';
   const title =
     match.homeName && match.awayName ? `${match.homeName} vs ${match.awayName}` : 'Live Match';
 
@@ -351,21 +327,38 @@ export const MatchPlayerModal: React.FC<MatchPlayerModalProps> = ({
       }}
     >
       {useEmbedOnly && safeEmbedUrl ? (
-        <iframe
-          src={safeEmbedUrl}
-          title={title}
-          sandbox="allow-scripts allow-forms allow-presentation"
-          allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
-          allowFullScreen
-          referrerPolicy="no-referrer"
-          className="fixed inset-0 h-screen w-screen border-0 bg-black"
-        />
+        <>
+          <iframe
+            src={safeEmbedUrl}
+            title={title}
+            sandbox="allow-scripts allow-same-origin allow-forms allow-presentation"
+            allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+            allowFullScreen
+            referrerPolicy="strict-origin-when-cross-origin"
+            className="fixed inset-0 h-screen w-screen border-0 bg-black"
+          />
+          {!controlsVisible && (
+            <button
+              type="button"
+              aria-label="Show player controls"
+              onClick={(e) => {
+                e.stopPropagation();
+                scheduleHideControls();
+              }}
+              onTouchStart={(e) => {
+                e.stopPropagation();
+                scheduleHideControls();
+              }}
+              className="fixed inset-0 z-10 h-screen w-screen cursor-pointer bg-transparent focus:outline-none"
+            />
+          )}
+        </>
       ) : (
         <video
           ref={videoRef}
           playsInline
           autoPlay
-          className={`fixed inset-0 h-screen w-screen bg-black ${fitClass}`}
+          className="fixed inset-0 h-screen w-screen bg-black object-contain"
           onPlay={() => {
             setIsPlaying(true);
             setBuffering(false);
@@ -459,23 +452,31 @@ export const MatchPlayerModal: React.FC<MatchPlayerModalProps> = ({
         </div>
       )}
 
-      {/* Top Scrim */}
+      {/* Top Scrim with Back button (always part of player controls) */}
       <div
-        className={`fixed inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/90 via-black/55 to-transparent px-10 pb-12 pt-8 transition-opacity duration-150 ${
-          controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+        className={`fixed inset-x-0 top-0 z-20 flex items-center justify-between bg-gradient-to-b from-black/90 via-black/55 to-transparent px-6 pb-12 pt-6 transition-opacity duration-150 sm:px-10 sm:pt-8 ${
+          controlsVisible ? 'pointer-events-none opacity-100' : 'pointer-events-none opacity-0'
         }`}
       >
-        <div className="flex items-center gap-4">
+        <div
+          className={`flex items-center gap-4 ${
+            controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
+          }`}
+        >
           <button
             type="button"
             data-focusable="true"
             data-player-primary={useEmbedOnly ? 'true' : undefined}
             data-focus-scale="subtle"
-            onClick={onClose}
+            onClick={(e) => {
+              e.stopPropagation();
+              onClose();
+            }}
             aria-label="Back"
-            className="flex h-12 w-12 items-center justify-center rounded-xl border border-[#2C2C2C] bg-[#191714]/85 text-[#F4F1EA]"
+            className="flex h-12 items-center gap-2 rounded-xl border border-[#2C2C2C] bg-[#191714]/90 px-4 text-sm font-semibold text-[#F4F1EA] shadow-lg backdrop-blur-sm hover:border-[#D4AF37]"
           >
             <ArrowLeft className="h-5 w-5" />
+            <span>Back</span>
           </button>
           <div>
             <h1 className="font-arabic text-xl font-semibold text-[#F4F1EA]">{title}</h1>
@@ -492,7 +493,11 @@ export const MatchPlayerModal: React.FC<MatchPlayerModalProps> = ({
         </div>
 
         {!useEmbedOnly && (
-          <div className="flex items-center gap-3">
+          <div
+            className={`flex items-center gap-3 ${
+              controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
+            }`}
+          >
             {servers.length > 1 && (
               <div className="relative">
                 <button
@@ -540,16 +545,6 @@ export const MatchPlayerModal: React.FC<MatchPlayerModalProps> = ({
               type="button"
               data-focusable="true"
               data-focus-scale="subtle"
-              onClick={handleFitCycle}
-              className="flex items-center gap-2 rounded-xl border border-[#2C2C2C] bg-[#191714]/85 px-4 py-2.5 text-sm font-medium text-[#F4F1EA]"
-            >
-              <Maximize2 className="h-4 w-4 text-[#D4AF37]" />
-              <span>{fitLabel}</span>
-            </button>
-            <button
-              type="button"
-              data-focusable="true"
-              data-focus-scale="subtle"
               onClick={handleEngineSwap}
               className="flex items-center gap-2 rounded-xl border border-[#2C2C2C] bg-[#191714]/85 px-4 py-2.5 text-sm font-medium text-[#F4F1EA]"
             >
@@ -580,7 +575,7 @@ export const MatchPlayerModal: React.FC<MatchPlayerModalProps> = ({
       {/* Bottom Scrim */}
       {!useEmbedOnly && (
         <div
-          className={`fixed inset-x-0 bottom-0 flex items-center justify-between gap-4 bg-gradient-to-t from-black/92 via-black/60 to-transparent px-10 pb-8 pt-14 transition-opacity duration-150 ${
+          className={`fixed inset-x-0 bottom-0 z-20 flex items-center justify-between gap-4 bg-gradient-to-t from-black/92 via-black/60 to-transparent px-6 pb-6 pt-14 transition-opacity duration-150 sm:px-10 sm:pb-8 ${
             controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
           }`}
         >

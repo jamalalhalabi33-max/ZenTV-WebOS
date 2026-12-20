@@ -1,23 +1,46 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  ChevronRight,
   Cpu,
   Globe,
-  Maximize2,
   Radio,
   ShieldCheck,
+  Tv,
 } from 'lucide-react';
-import type { AppSettings, VideoFitMode } from '../types';
+import type { AppSettings, FavoriteCategory } from '../types';
+import { waitAndFocus } from '../lib/dpad';
+import { MatchesSourceModal } from './MatchesSourceModal';
 import { ZenSwitch } from './ZenSwitch';
 
 interface SettingsViewProps {
   settings: AppSettings;
+  favoriteCategories: FavoriteCategory[];
   onChange: (next: AppSettings) => void;
+  onModalActiveChange?: (active: boolean) => void;
 }
 
-export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onChange }) => {
+export const SettingsView: React.FC<SettingsViewProps> = ({
+  settings,
+  favoriteCategories,
+  onChange,
+  onModalActiveChange,
+}) => {
+  const [sourceModalOpen, setSourceModalOpen] = useState(false);
+
+  useEffect(() => {
+    onModalActiveChange?.(sourceModalOpen);
+  }, [sourceModalOpen, onModalActiveChange]);
+
   const update = (patch: Partial<AppSettings>) => {
     onChange({ ...settings, ...patch });
   };
+
+  const matchSourceLabel =
+    settings.matchSourceMode === 'bein_ar' ? 'beIN SPORTS' : 'Default';
+  const matchSourceSub =
+    settings.matchSourceMode === 'bein_ar' && settings.beinFavoriteCategoryName
+      ? settings.beinFavoriteCategoryName
+      : '';
 
   return (
     <div className="zen-fade-in mx-auto w-full max-w-3xl px-8 py-9">
@@ -106,39 +129,52 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onChange }
           <ZenSwitch checked={settings.hlsModeEnabled} />
         </button>
 
-        {/* Video Scaling Selector */}
-        <div className="flex flex-col gap-4 px-6 py-4 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-center gap-4">
+        {/* Match Source (Default / beIN SPORTS Mode) */}
+        <button
+          type="button"
+          data-focusable="true"
+          data-focus-key="settings:match-source"
+          data-focus-scale="subtle"
+          onClick={() => setSourceModalOpen(true)}
+          className="flex w-full items-center justify-between gap-4 px-6 py-4 text-left transition-colors hover:bg-[#22201C]"
+        >
+          <div className="flex min-w-0 items-center gap-4">
             <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[#2C2C2C] bg-[#141311] text-[#D4AF37]">
-              <Maximize2 className="h-5 w-5" />
+              <Tv className="h-5 w-5" />
             </div>
-            <div className="text-base font-semibold text-[#F4F1EA]">Video scaling</div>
+            <div className="min-w-0">
+              <div className="text-base font-semibold text-[#F4F1EA]">Match source</div>
+              {matchSourceSub && (
+                <div className="font-arabic truncate text-xs text-[#9E9B93]">{matchSourceSub}</div>
+              )}
+            </div>
           </div>
-
-          <div className="flex items-center gap-1.5 rounded-xl border border-[#2C2C2C] bg-[#141311] p-1 shrink-0">
-            {([
-              { value: 'contain', label: 'Fit' },
-              { value: 'fill', label: 'Fill' },
-              { value: 'cover', label: 'Zoom' },
-            ] as Array<{ value: VideoFitMode; label: string }>).map((opt) => (
-              <button
-                key={opt.value}
-                type="button"
-                data-focusable="true"
-                data-focus-scale="subtle"
-                onClick={() => update({ videoFit: opt.value })}
-                className={`rounded-lg px-4 py-2 text-sm font-semibold whitespace-nowrap ${
-                  (settings.videoFit || 'contain') === opt.value
-                    ? 'border border-[#D4AF37] bg-[#262215] text-[#D4AF37]'
-                    : 'border border-transparent text-[#9E9B93] hover:text-[#F4F1EA]'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
+          <div className="flex shrink-0 items-center gap-2 text-sm font-semibold text-[#D4AF37]">
+            <span>{matchSourceLabel}</span>
+            <ChevronRight className="h-4 w-4 text-[#9E9B93]" />
           </div>
-        </div>
+        </button>
       </div>
+
+      <MatchesSourceModal
+        open={sourceModalOpen}
+        currentMode={settings.matchSourceMode || 'default'}
+        currentCategoryId={settings.beinFavoriteCategoryId || ''}
+        favoriteCategories={favoriteCategories}
+        onSave={(mode, category) => {
+          setSourceModalOpen(false);
+          update({
+            matchSourceMode: mode,
+            beinFavoriteCategoryId: category ? category.id : settings.beinFavoriteCategoryId,
+            beinFavoriteCategoryName: category ? category.title : settings.beinFavoriteCategoryName,
+          });
+          waitAndFocus({ focusKey: 'settings:match-source', selector: 'main [data-focus-default="true"]' });
+        }}
+        onClose={() => {
+          setSourceModalOpen(false);
+          waitAndFocus({ focusKey: 'settings:match-source', selector: 'main [data-focus-default="true"]' });
+        }}
+      />
     </div>
   );
 };

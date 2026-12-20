@@ -20,7 +20,6 @@ import type {
   StalkerMediaItem,
   StalkerMediaType,
   StalkerPortal,
-  VideoFitMode,
 } from './types';
 import { ensureWebOsProxyService, getProxiedImageUrl } from './lib/api';
 import {
@@ -159,6 +158,7 @@ export default function App() {
     playlist: StalkerMediaItem[];
   } | null>(null);
   const [matchModalOpen, setMatchModalOpen] = useState(false);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
 
   // Toast notification for long-press favorites
   const [toast, setToast] = useState<string | null>(null);
@@ -301,16 +301,16 @@ export default function App() {
     [settings, handleSettingsChange]
   );
 
-  const handleSwitchFit = useCallback(
-    (videoFit: VideoFitMode) => {
-      handleSettingsChange({ ...settings, videoFit });
-    },
-    [settings, handleSettingsChange]
-  );
-
   const handleClosePlayer = useCallback(() => {
     const returnItem = playback?.item;
     setPlayback(null);
+    if (activeTab === 'matches' && !activePortalId) {
+      waitAndFocus({
+        focusKey: recallFocus('matches'),
+        selector: 'main [data-focus-default="true"]',
+      });
+      return;
+    }
     if (returnItem) {
       const exactKey = `item:${returnItem.id}:${returnItem.seriesNumber || 0}`;
       waitAndFocus({
@@ -318,7 +318,7 @@ export default function App() {
         selector: `[data-focus-key="favitem:${playback?.portal.id}_${returnItem.mediaType}_${returnItem.id}"], main [data-focus-default="true"]`,
       });
     }
-  }, [playback]);
+  }, [playback, activeTab, activePortalId]);
 
   // Global LG webOS TV D-pad & Back button controller
   useEffect(() => {
@@ -330,6 +330,7 @@ export default function App() {
         target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA');
 
       if (isBackEvent(e)) {
+        if (settingsModalOpen) return;
         e.preventDefault();
         if (portalModalOpen) {
           setPortalModalOpen(false);
@@ -378,7 +379,7 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('pointerover', onPointerOver);
     };
-  }, [playback, matchModalOpen, portalModalOpen, activePortal, activeTab]);
+  }, [playback, matchModalOpen, settingsModalOpen, portalModalOpen, activePortal, activeTab]);
 
   // Rank portals, favorites, and favorite categories with ZenTV SearchMatcher
   const filteredPortals = useMemo(
@@ -496,13 +497,22 @@ export default function App() {
           <MatchesView
             searchQuery={searchQuery}
             settings={settings}
+            portals={portals}
+            favoriteCategories={favoriteCategories}
+            onPlayStalkerChannel={(portal, item, playlist) =>
+              setPlayback({ portal, item, playlist })
+            }
             onSwitchEngine={handleSwitchEngine}
-            onSwitchFit={handleSwitchFit}
             onNotify={showToast}
             onModalActiveChange={setMatchModalOpen}
           />
         ) : activeTab === 'settings' ? (
-          <SettingsView settings={settings} onChange={handleSettingsChange} />
+          <SettingsView
+            settings={settings}
+            favoriteCategories={favoriteCategories}
+            onChange={handleSettingsChange}
+            onModalActiveChange={setSettingsModalOpen}
+          />
         ) : activeTab === 'favorites' ? (
           <div className="zen-fade-in px-10 py-9">
             <div className="mb-8">
@@ -717,7 +727,6 @@ export default function App() {
             setPlayback((prev) => (prev ? { ...prev, item: nextItem } : null))
           }
           onSwitchEngine={handleSwitchEngine}
-          onSwitchFit={handleSwitchFit}
           onClose={handleClosePlayer}
         />
       )}

@@ -510,7 +510,7 @@ export async function handleIndexPlaylist(req: Request, res: Response): Promise<
   try {
     result = await fetchWithSafeRedirects(
       session.upstreamUrl,
-      buildPortalHeaders(session.portal, session.portal.lastToken)
+      buildMediaHeadersForTarget(session, session.upstreamUrl)
     );
     if (result.response.ok) {
       text = await result.response.text();
@@ -523,7 +523,7 @@ export async function handleIndexPlaylist(req: Request, res: Response): Promise<
         if (refreshed) {
           result = await fetchWithSafeRedirects(
             session.upstreamUrl,
-            buildPortalHeaders(session.portal, session.portal.lastToken)
+            buildMediaHeadersForTarget(session, session.upstreamUrl)
           );
           if (result.response.ok) {
             text = await result.response.text();
@@ -551,6 +551,33 @@ export async function handleIndexPlaylist(req: Request, res: Response): Promise<
   res.status(200).send(rewritten);
 }
 
+function buildMediaHeadersForTarget(
+  session: StalkerHekSession,
+  targetUrl: string,
+  extraHeaders: Record<string, string> = {}
+): Record<string, string> {
+  let samePortalHost = true;
+  try {
+    const portalHost = new URL(session.portal.endpointUrl || session.portal.portalUrl).hostname;
+    const targetHost = new URL(targetUrl).hostname;
+    if (portalHost && targetHost) {
+      samePortalHost = sameRootDomain(portalHost, targetHost);
+    }
+  } catch {
+    samePortalHost = false;
+  }
+
+  if (samePortalHost) {
+    return buildPortalHeaders(session.portal, session.portal.lastToken);
+  }
+  const portalHeaders = buildPortalHeaders(session.portal, session.portal.lastToken);
+  return {
+    'User-Agent': portalHeaders['User-Agent'],
+    Accept: '*/*',
+    ...extraHeaders,
+  };
+}
+
 export async function handleSubPlaylist(req: Request, res: Response): Promise<void> {
   const session = getStalkerHekSession(String(req.params.sessionId || ''));
   if (!session) {
@@ -566,7 +593,7 @@ export async function handleSubPlaylist(req: Request, res: Response): Promise<vo
   try {
     const { response, finalUrl } = await fetchWithSafeRedirects(
       targetUrl,
-      buildPortalHeaders(session.portal, session.portal.lastToken)
+      buildMediaHeadersForTarget(session, targetUrl)
     );
     if (!response.ok) {
       res.status(response.status).send('Upstream sub-playlist error');
@@ -610,7 +637,7 @@ export async function handleMediaProxy(req: Request, res: Response, forceSession
   try {
     let { response } = await fetchWithSafeRedirects(
       targetUrl,
-      buildPortalHeaders(session.portal, session.portal.lastToken),
+      buildMediaHeadersForTarget(session, targetUrl),
       extraHeaders,
       30_000
     );
@@ -619,7 +646,7 @@ export async function handleMediaProxy(req: Request, res: Response, forceSession
       if (refreshed) {
         ({ response } = await fetchWithSafeRedirects(
           session.upstreamUrl,
-          buildPortalHeaders(session.portal, session.portal.lastToken),
+          buildMediaHeadersForTarget(session, session.upstreamUrl),
           extraHeaders,
           30_000
         ));

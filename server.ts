@@ -23,13 +23,16 @@ import {
 import {
   destroyMatchSession,
   fetchTodayMatches,
-  handleMatchEmbedProxy,
   handleMatchImageProxy,
   handleMatchIndexPlaylist,
   handleMatchSegmentProxy,
   handleMatchSubPlaylist,
   resolveMatchStreams,
 } from './server/matchesEngine.ts';
+import {
+  annotateMatchesWithBeinSchedule,
+  getBeinSchedule,
+} from './server/beinSchedule.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -239,13 +242,29 @@ app.get('/api/stalker/image', async (req, res) => {
 });
 
 // Matches API & Referer/Origin HLS Proxy Routes (ZenTV fabor-tv.to/fabor5/ source)
-app.get('/api/matches', async (_req, res) => {
+app.get('/api/matches', async (req, res) => {
   try {
+    const mode = String(req.query.mode || '');
     const data = await fetchTodayMatches();
+    const matches =
+      mode === 'bein_ar' ? await annotateMatchesWithBeinSchedule(data.matches) : data.matches;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ matches, fetchedAt: data.fetchedAt });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to load matches.' });
+  }
+});
+
+app.get('/api/matches/bein-schedule', async (req, res) => {
+  try {
+    const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const data = await getBeinSchedule(refresh);
     res.setHeader('Cache-Control', 'no-store');
     res.json(data);
   } catch (err) {
-    res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to load matches.' });
+    res
+      .status(502)
+      .json({ error: err instanceof Error ? err.message : 'Failed to load beIN schedule.' });
   }
 });
 
@@ -268,7 +287,6 @@ app.post('/api/matches/resolve', async (req, res) => {
 app.get('/api/matches/proxy/:sessionId/:serverIdx/index.m3u8', handleMatchIndexPlaylist);
 app.get('/api/matches/proxy/:sessionId/:serverIdx/sub', handleMatchSubPlaylist);
 app.get('/api/matches/proxy/:sessionId/:serverIdx/seg', handleMatchSegmentProxy);
-app.get('/api/matches/embed', handleMatchEmbedProxy);
 app.get('/api/matches/image', handleMatchImageProxy);
 app.delete('/api/matches/session/:sessionId', (req, res) => {
   const removed = destroyMatchSession(String(req.params.sessionId || ''));
