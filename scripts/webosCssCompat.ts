@@ -123,13 +123,70 @@ const STATIC_VARS: Record<string, string> = {
   '--blur-sm': '8px',
   '--default-transition-duration': '0.15s',
   '--default-transition-timing-function': 'cubic-bezier(0.4, 0, 0.2, 1)',
+  '--default-font-family':
+    '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
+  '--default-mono-font-family':
+    'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
   '--font-sans':
     '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
   '--font-mono':
     'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
 };
 
-function normalizeCssValue(raw: string, assetRelPrefix = '.'): string {
+/**
+ * Resolves any `var(--name)` or `var(--name, fallback)` with nested parentheses handled safely.
+ */
+function unwrapVarFunctions(input: string, varMap: Record<string, string>): string {
+  let out = input;
+  for (let pass = 0; pass < 6; pass++) {
+    let changed = false;
+    let result = '';
+    let i = 0;
+    while (i < out.length) {
+      if (out.slice(i, i + 4) === 'var(') {
+        let depth = 1;
+        let j = i + 4;
+        let commaIdx = -1;
+        while (j < out.length && depth > 0) {
+          const ch = out[j];
+          if (ch === '(') depth++;
+          else if (ch === ')') depth--;
+          else if (ch === ',' && depth === 1 && commaIdx === -1) commaIdx = j;
+          j++;
+        }
+        if (depth === 0) {
+          const inner = out.slice(i + 4, j - 1);
+          const name = (commaIdx === -1 ? inner : out.slice(i + 4, commaIdx)).trim();
+          const fallback = commaIdx === -1 ? undefined : out.slice(commaIdx + 1, j - 1).trim();
+
+          if (Object.prototype.hasOwnProperty.call(varMap, name)) {
+            result += varMap[name];
+            changed = true;
+            i = j;
+            continue;
+          }
+          if (fallback !== undefined) {
+            result += fallback;
+            changed = true;
+            i = j;
+            continue;
+          }
+        }
+      }
+      result += out[i];
+      i++;
+    }
+    out = result;
+    if (!changed) break;
+  }
+  return out;
+}
+
+function normalizeCssValue(
+  raw: string,
+  assetRelPrefix = '.',
+  varMap: Record<string, string> = STATIC_VARS
+): string {
   let val = raw;
 
   // 1. Convert color-mix(...) BEFORE stripping "in oklab"
@@ -179,13 +236,17 @@ function normalizeCssValue(raw: string, assetRelPrefix = '.'): string {
     return `rgba(${r}, ${g}, ${b}, ${formatAlpha(a)})`;
   });
 
-  // 5. Resolve known Tailwind theme CSS variables & spacing calcs statically so Chromium 68/53 never skips them
-  for (const [k, v] of Object.entries(STATIC_VARS)) {
-    val = val.split(`var(${k})`).join(v);
-  }
+  // 5. Resolve known CSS vars (theme tokens, --zen-*, fallback defaults) statically
+  val = unwrapVarFunctions(val, varMap);
+
+  // 6. Collapse static Tailwind v4 arithmetic calcs (handling both 0.25rem and Vite-minified .25rem)
   val = val.replace(
-    /calc\(\s*0\.25rem\s*\*\s*([0-9.]+)\s*\)/g,
-    (_m, factor: string) => `${formatNum(0.25 * Number(factor))}rem`
+    /(^|[^\d.])0?\.25rem\s*\*\s*([0-9.]+)(?=\s*[*\/+\-)])/g,
+    (_m, prefix: string, factor: string) => `${prefix}${formatNum(0.25 * Number(factor))}rem`
+  );
+  val = val.replace(
+    /calc\(\s*([0-9.]+(?:rem|px|em))\s*\)/g,
+    (_m, unitVal: string) => unitVal
   );
   val = val.replace(
     /calc\(\s*\(([0-9.]+rem)\)\s*\/\s*2\s*\)/g,
@@ -196,10 +257,10 @@ function normalizeCssValue(raw: string, assetRelPrefix = '.'): string {
     '-50%'
   );
 
-  // 6. Ensure font and brand asset URLs inside dist/assets/*.css resolve correctly for webOS file://
+  // 7. Ensure font and brand asset URLs inside dist/assets/*.css resolve correctly for webOS file://
   val = val.replace(/url\((["']?)(?:\.\/|\/)(fonts|brand)\//g, `url($1${assetRelPrefix}/$2/`);
 
-  // 7. Replace 1lh with 1em for Chrome 68 compatibility
+  // 8. Replace 1lh with 1em for Chrome 68 compatibility
   val = val.replace(/\b1lh\b/g, '1em');
 
   return val;
@@ -374,9 +435,10 @@ function expandLogicalDeclarations(rule: Rule): void {
       replaceWith([['margin-top', val]]);
     } else if (prop === 'margin-block-end') {
       replaceWith([['margin-bottom', val]]);
-    } else if (prop === 'translate') {
+    } else if (prop === 'appearance') {
       replaceWith([
-        ['transform', 'translate3d(var(--tw-translate-x, 0), var(--tw-translate-y, 0), 0)'],
+        ['-webkit-appearance', val],
+        ['appearance', val],
       ]);
     } else if (prop === 'border-style' && val.trim() === 'var(--tw-border-style)') {
       node.value = 'solid';
@@ -388,6 +450,26 @@ function expandLogicalDeclarations(rule: Rule): void {
       node.value = 'solid';
     } else if (prop === 'border-left-style' && val.trim() === 'var(--tw-border-style)') {
       node.value = 'solid';
+    } else if (prop === 'transition-property') {
+      const cleaned = val
+        .split(',')
+        .map((p) => p.trim())
+        .filter(
+          (p) =>
+            p &&
+            !p.startsWith('--tw-') &&
+            p !== 'translate' &&
+            p !== 'scale' &&
+            p !== 'rotate'
+        );
+      if (cleaned.length > 0) {
+        node.value = cleaned.join(', ');
+      }
+    } else if (
+      (prop === 'font-feature-settings' || prop === 'font-variation-settings') &&
+      val.trim() === 'normal'
+    ) {
+      node.remove();
     }
   }
 }
@@ -484,6 +566,381 @@ function unwrapAtRules(root: Root): void {
   }
 }
 
+function expandFontFaceWeightRanges(root: Root): void {
+  const fontRules: AtRule[] = [];
+  root.walkAtRules('font-face', (atRule) => {
+    fontRules.push(atRule);
+  });
+
+  for (const atRule of fontRules) {
+    const weightDecl = (atRule.nodes ?? []).find(
+      (n): n is Declaration => n.type === 'decl' && n.prop.toLowerCase() === 'font-weight'
+    );
+    if (!weightDecl) continue;
+
+    const rangeMatch = weightDecl.value.trim().match(/^(\d+)\s+(\d+)$/);
+    if (!rangeMatch) continue;
+
+    const minW = Number(rangeMatch[1]);
+    const maxW = Number(rangeMatch[2]);
+    const discreteWeights = [300, 400, 500, 600, 700, 800].filter((w) => w >= minW && w <= maxW);
+    if (discreteWeights.length <= 1) {
+      weightDecl.value = String(minW);
+      continue;
+    }
+
+    const replacements = discreteWeights.map((w) => {
+      const cloned = atRule.clone();
+      cloned.walkDecls('font-weight', (d) => {
+        d.value = String(w);
+      });
+      return cloned;
+    });
+    atRule.replaceWith(...replacements);
+  }
+}
+
+function collectRootVariables(root: Root): Record<string, string> {
+  const vars: Record<string, string> = { ...STATIC_VARS };
+  root.walkRules((rule) => {
+    const sel = rule.selector.trim();
+    if (sel === ':root' || sel === ':root, :host') {
+      rule.walkDecls((decl) => {
+        if (decl.prop.startsWith('--') && !decl.prop.startsWith('--tw-')) {
+          let v = decl.value.trim();
+          const divMatch = v.match(/^calc\(\s*([0-9.]+)\s*\/\s*([0-9.]+)\s*\)$/);
+          if (divMatch) {
+            v = formatNum(Number(divMatch[1]) / Number(divMatch[2]));
+          }
+          vars[decl.prop] = v;
+        }
+      });
+    }
+  });
+  return vars;
+}
+
+function flattenTailwindUtilities(root: Root): void {
+  const directions = new Map<string, string>();
+  const fromStops = new Map<string, { selector: string; color: string; isPseudo: boolean }>();
+  const viaStops = new Map<string, { selector: string; color: string; isPseudo: boolean }>();
+  const toStops = new Map<string, { selector: string; color: string; isPseudo: boolean }>();
+
+  const translateX = new Map<string, string>();
+  const translateY = new Map<string, string>();
+
+  const brightnessRules = new Map<string, string>();
+  const grayscaleRules = new Map<string, string>();
+  const blurRules = new Map<string, string>();
+
+  let gradientAnchor: Rule | null = null;
+  let filterAnchor: Rule | null = null;
+  let translateAnchor: Rule | null = null;
+  let spaceYAnchor: Rule | null = null;
+
+  const rulesToProcess: Rule[] = [];
+  root.walkRules((rule) => {
+    rulesToProcess.push(rule);
+  });
+
+  for (const rule of rulesToProcess) {
+    const sel = rule.selector.trim();
+    const decls = (rule.nodes ?? []).filter((n): n is Declaration => n.type === 'decl');
+
+    // Collect gradient pieces and strip old CSS variable indirection rules
+    const gradPosDecl = decls.find((d) => d.prop === '--tw-gradient-position');
+    const gradFromDecl = decls.find((d) => d.prop === '--tw-gradient-from');
+    const gradViaDecl = decls.find((d) => d.prop === '--tw-gradient-via');
+    const gradToDecl = decls.find((d) => d.prop === '--tw-gradient-to');
+
+    if (gradPosDecl && sel.startsWith('.')) {
+      directions.set(sel, gradPosDecl.value.trim());
+      if (!gradientAnchor) gradientAnchor = rule;
+      else rule.remove();
+      continue;
+    }
+    if (gradFromDecl && sel.startsWith('.')) {
+      fromStops.set(sel, {
+        selector: sel,
+        color: gradFromDecl.value.trim(),
+        isPseudo: sel.includes(':hover') || sel.includes(':focus') || sel.includes(':active'),
+      });
+      if (!gradientAnchor) gradientAnchor = rule;
+      else rule.remove();
+      continue;
+    }
+    if (gradViaDecl && sel.startsWith('.')) {
+      viaStops.set(sel, {
+        selector: sel,
+        color: gradViaDecl.value.trim(),
+        isPseudo: sel.includes(':hover') || sel.includes(':focus') || sel.includes(':active'),
+      });
+      if (!gradientAnchor) gradientAnchor = rule;
+      else rule.remove();
+      continue;
+    }
+    if (gradToDecl && sel.startsWith('.')) {
+      toStops.set(sel, {
+        selector: sel,
+        color: gradToDecl.value.trim(),
+        isPseudo: sel.includes(':hover') || sel.includes(':focus') || sel.includes(':active'),
+      });
+      if (!gradientAnchor) gradientAnchor = rule;
+      else rule.remove();
+      continue;
+    }
+
+    // Shadows -> static box-shadow only
+    const twShadowDecl = decls.find((d) => d.prop === '--tw-shadow');
+    if (twShadowDecl) {
+      const staticShadow = twShadowDecl.value.trim();
+      const hasImportant = decls.some((d) => d.prop === 'box-shadow' && d.important) || twShadowDecl.important;
+      rule.removeAll();
+      rule.append({ prop: 'box-shadow', value: staticShadow, important: hasImportant });
+      continue;
+    }
+
+    // Transforms -> static translate3d (remove empty .transform chain)
+    const txDecl = decls.find((d) => d.prop === '--tw-translate-x');
+    const tyDecl = decls.find((d) => d.prop === '--tw-translate-y');
+    if ((txDecl || tyDecl) && sel.startsWith('.')) {
+      if (txDecl) translateX.set(sel, txDecl.value.trim());
+      if (tyDecl) translateY.set(sel, tyDecl.value.trim());
+      const xVal = txDecl ? txDecl.value.trim() : '0';
+      const yVal = tyDecl ? tyDecl.value.trim() : '0';
+      rule.removeAll();
+      rule.append({ prop: 'transform', value: `translate3d(${xVal}, ${yVal}, 0)` });
+      if (!translateAnchor) translateAnchor = rule;
+      continue;
+    }
+    if (sel === '.transform' && decls.some((d) => d.value.includes('--tw-rotate-x'))) {
+      rule.remove();
+      continue;
+    }
+
+    // Filters -> static filter + combined filter support
+    const brDecl = decls.find((d) => d.prop === '--tw-brightness');
+    const gsDecl = decls.find((d) => d.prop === '--tw-grayscale');
+    const blDecl = decls.find((d) => d.prop === '--tw-blur');
+    if ((brDecl || gsDecl || blDecl) && sel.startsWith('.')) {
+      const parts: string[] = [];
+      if (blDecl) {
+        blurRules.set(sel, blDecl.value.trim());
+        parts.push(blDecl.value.trim());
+      }
+      if (gsDecl) {
+        grayscaleRules.set(sel, gsDecl.value.trim());
+        parts.push(gsDecl.value.trim());
+      }
+      if (brDecl) {
+        brightnessRules.set(sel, brDecl.value.trim());
+        parts.push(brDecl.value.trim());
+      }
+      rule.removeAll();
+      rule.append({ prop: 'filter', value: parts.join(' ') });
+      filterAnchor = rule;
+      continue;
+    }
+    if (sel === '.filter' && decls.some((d) => d.value.includes('--tw-blur'))) {
+      rule.remove();
+      continue;
+    }
+
+    // Backdrop filter -> static -webkit-backdrop-filter + backdrop-filter
+    const bdBlurDecl = decls.find((d) => d.prop === '--tw-backdrop-blur');
+    if (bdBlurDecl) {
+      const blurVal = bdBlurDecl.value.trim();
+      rule.removeAll();
+      rule.append({ prop: '-webkit-backdrop-filter', value: blurVal });
+      rule.append({ prop: 'backdrop-filter', value: blurVal });
+      continue;
+    }
+    if (sel === '.backdrop-filter' && decls.some((d) => d.value.includes('--tw-backdrop-blur'))) {
+      rule.remove();
+      continue;
+    }
+
+    // Tabular nums -> direct font-variant-numeric
+    if (decls.some((d) => d.prop === '--tw-numeric-spacing')) {
+      rule.removeAll();
+      rule.append({ prop: 'font-variant-numeric', value: 'tabular-nums' });
+      continue;
+    }
+
+    // space-y / space-x -> resolve reverse: 0 statically
+    if (decls.some((d) => d.prop === '--tw-space-y-reverse')) {
+      const mbDecl = decls.find((d) => d.prop === 'margin-bottom');
+      const amtMatch = mbDecl?.value.match(/calc\(\s*([0-9.]+(?:rem|px|em))\s*\*/);
+      if (amtMatch) {
+        rule.removeAll();
+        rule.append({ prop: 'margin-top', value: '0' });
+        rule.append({ prop: 'margin-bottom', value: amtMatch[1] });
+      }
+      if (!spaceYAnchor) spaceYAnchor = rule;
+      continue;
+    }
+    if (decls.some((d) => d.prop === '--tw-space-x-reverse')) {
+      const mrDecl = decls.find((d) => d.prop === 'margin-right');
+      const amtMatch = mrDecl?.value.match(/calc\(\s*([0-9.]+(?:rem|px|em))\s*\*/);
+      if (amtMatch) {
+        rule.removeAll();
+        rule.append({ prop: 'margin-left', value: '0' });
+        rule.append({ prop: 'margin-right', value: amtMatch[1] });
+      }
+      continue;
+    }
+
+    // divide-y -> resolve reverse: 0 statically
+    if (decls.some((d) => d.prop === '--tw-divide-y-reverse')) {
+      rule.removeAll();
+      rule.append({ prop: 'border-top-style', value: 'solid' });
+      rule.append({ prop: 'border-bottom-style', value: 'solid' });
+      rule.append({ prop: 'border-top-width', value: '0' });
+      rule.append({ prop: 'border-bottom-width', value: '1px' });
+      continue;
+    }
+
+    // Strip leftover --tw-* variable assignments on remaining rules (.font-bold, .leading-*, .duration-*, *, :before, :after)
+    for (const d of decls) {
+      if (d.prop.startsWith('--tw-')) {
+        d.remove();
+      }
+    }
+
+    // Remove global reset blocks that only held --tw-* defaults
+    if ((rule.nodes ?? []).length === 0) {
+      rule.remove();
+    }
+  }
+
+  // Emit static gradient combination rules replacing Tailwind v4 --tw-gradient-stops chains
+  if (gradientAnchor && directions.size > 0) {
+    const newGradRules: Rule[] = [];
+
+    // 1. Direction + from (fallback if no to-* given)
+    for (const [dirSel, dirVal] of directions.entries()) {
+      for (const from of fromStops.values()) {
+        const r = postcss.rule({ selector: `${dirSel}${from.selector}` });
+        r.append({ prop: 'background-image', value: `linear-gradient(${dirVal}, ${from.color}, transparent)` });
+        newGradRules.push(r);
+      }
+    }
+
+    // 2. Direction + from + to (non-pseudo first, pseudo hover/focus last)
+    const sortedFroms = [...fromStops.values()].sort((a, b) => Number(a.isPseudo) - Number(b.isPseudo));
+    const sortedTos = [...toStops.values()].sort((a, b) => Number(a.isPseudo) - Number(b.isPseudo));
+
+    for (const [dirSel, dirVal] of directions.entries()) {
+      for (const from of sortedFroms) {
+        for (const to of sortedTos) {
+          const r = postcss.rule({ selector: `${dirSel}${from.selector}${to.selector}` });
+          r.append({ prop: 'background-image', value: `linear-gradient(${dirVal}, ${from.color}, ${to.color})` });
+          newGradRules.push(r);
+        }
+      }
+    }
+
+    // 3. Direction + from + via + to (higher specificity (0,4,0), placed after 2-stop rules)
+    for (const [dirSel, dirVal] of directions.entries()) {
+      for (const from of sortedFroms) {
+        for (const via of viaStops.values()) {
+          for (const to of sortedTos) {
+            const r = postcss.rule({
+              selector: `${dirSel}${from.selector}${via.selector}${to.selector}`,
+            });
+            r.append({
+              prop: 'background-image',
+              value: `linear-gradient(${dirVal}, ${from.color}, ${via.color}, ${to.color})`,
+            });
+            newGradRules.push(r);
+          }
+        }
+      }
+    }
+
+    if (newGradRules.length > 0) {
+      gradientAnchor.replaceWith(...newGradRules);
+    } else {
+      gradientAnchor.remove();
+    }
+  }
+
+  // Emit combined translateX + translateY rules if both classes are ever combined
+  if (translateAnchor && translateX.size > 0 && translateY.size > 0) {
+    const comboNodes: Rule[] = [];
+    for (const [xSel, xVal] of translateX.entries()) {
+      for (const [ySel, yVal] of translateY.entries()) {
+        const r = postcss.rule({ selector: `${xSel}${ySel}` });
+        r.append({ prop: 'transform', value: `translate3d(${xVal}, ${yVal}, 0)` });
+        comboNodes.push(r);
+      }
+    }
+    translateAnchor.after(comboNodes);
+  }
+
+  // Emit combined filter rules (e.g. .grayscale-[55%].brightness-75)
+  if (filterAnchor && grayscaleRules.size > 0 && brightnessRules.size > 0) {
+    const comboFilters: Rule[] = [];
+    for (const [gSel, gVal] of grayscaleRules.entries()) {
+      for (const [bSel, bVal] of brightnessRules.entries()) {
+        const r = postcss.rule({ selector: `${gSel}${bSel}` });
+        r.append({ prop: 'filter', value: `${gVal} ${bVal}` });
+        comboFilters.push(r);
+      }
+    }
+    filterAnchor.after(comboFilters);
+  }
+
+  // Ensure .leading-* overrides .text-* line-height in document cascade
+  const leadingRules: Rule[] = [];
+  let lastTextRule: Rule | null = null;
+  root.walkRules((r) => {
+    if (r.parent !== root) return;
+    if (/^\.text-(xs|sm|base|lg|xl|2xl|3xl)$/.test(r.selector.trim())) {
+      lastTextRule = r;
+    } else if (/^\.leading-/.test(r.selector.trim())) {
+      leadingRules.push(r);
+    }
+  });
+  if (lastTextRule && leadingRules.length > 0) {
+    for (const lr of leadingRules) {
+      lr.remove();
+      (lastTextRule as Rule).after(lr);
+      lastTextRule = lr;
+    }
+  }
+}
+
+function deduplicateRulesAndCleanEmpty(root: Root): void {
+  const seenExact = new Set<string>();
+  const toRemove: ChildNode[] = [];
+
+  root.walkRules((rule) => {
+    const sel = rule.selector.trim();
+    // Remove Tailwind's built-in `:root` token dump now that all vars are statically inlined
+    if (sel === ':root' || sel === ':root, :host') {
+      toRemove.push(rule);
+      return;
+    }
+    const decls = (rule.nodes ?? []).filter((n): n is Declaration => n.type === 'decl');
+    if (decls.length === 0) {
+      toRemove.push(rule);
+      return;
+    }
+    const parentKey = rule.parent?.type === 'atrule' ? `@${(rule.parent as AtRule).name} ${(rule.parent as AtRule).params}` : 'root';
+    const sig = `${parentKey}|${sel}|${decls.map((d) => `${d.prop}:${d.value}${d.important ? '!important' : ''}`).join(';')}`;
+    if (seenExact.has(sig)) {
+      toRemove.push(rule);
+      return;
+    }
+    seenExact.add(sig);
+  });
+
+  for (const n of toRemove) {
+    n.remove();
+  }
+}
+
 export function downgradeCssForChrome68(
   rawCss: string,
   options?: { assetRelPrefix?: string }
@@ -492,9 +949,19 @@ export function downgradeCssForChrome68(
   const assetRelPrefix = options?.assetRelPrefix || '.';
 
   unwrapAtRules(root);
+  expandFontFaceWeightRanges(root);
+
+  const rootVars = collectRootVariables(root);
 
   root.walkDecls((decl) => {
-    decl.value = normalizeCssValue(decl.value, assetRelPrefix);
+    if (decl.prop.startsWith('--')) return;
+    decl.value = normalizeCssValue(decl.value, assetRelPrefix, rootVars);
+  });
+
+  // Also normalize values inside --tw-shadow / --tw-gradient-* before flattening them
+  root.walkDecls((decl) => {
+    if (!decl.prop.startsWith('--tw-')) return;
+    decl.value = normalizeCssValue(decl.value, assetRelPrefix, rootVars);
   });
 
   const nodesToInspect: ChildNode[] = [];
@@ -513,32 +980,9 @@ export function downgradeCssForChrome68(
     expandLogicalDeclarations(node);
   }
 
-  root.walkRules((rule) => {
-    if (rule.selector === '.brightness-75') {
-      rule.prepend({ prop: 'filter', value: 'brightness(75%)' });
-    } else if (rule.selector === '.grayscale-\\[55\\%\\]') {
-      rule.prepend({ prop: 'filter', value: 'grayscale(55%)' });
-    } else if (rule.selector === '.backdrop-blur-sm') {
-      rule.prepend({ prop: '-webkit-backdrop-filter', value: 'blur(4px)' });
-      rule.prepend({ prop: 'backdrop-filter', value: 'blur(4px)' });
-    } else if (rule.selector === '.tabular-nums') {
-      rule.prepend({ prop: 'font-variant-numeric', value: 'tabular-nums' });
-    } else if (rule.selector === '.shadow-2xl') {
-      rule.prepend({ prop: 'box-shadow', value: '0 25px 50px -12px rgba(0, 0, 0, 0.25)' });
-    } else if (rule.selector === '.shadow-xl') {
-      rule.prepend({
-        prop: 'box-shadow',
-        value: '0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 8px 10px -6px rgba(0, 0, 0, 0.1)',
-      });
-    } else if (rule.selector === '.shadow-lg') {
-      rule.prepend({
-        prop: 'box-shadow',
-        value: '0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -4px rgba(0, 0, 0, 0.1)',
-      });
-    }
-  });
-
+  flattenTailwindUtilities(root);
   addFlexGapFallbacks(root);
+  deduplicateRulesAndCleanEmpty(root);
 
   return root.toString();
 }
