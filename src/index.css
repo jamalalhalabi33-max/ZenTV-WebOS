@@ -1,0 +1,174 @@
+@import "tailwindcss";
+
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  src: url("/fonts/plus_jakarta_sans.ttf") format("truetype");
+  font-weight: 400 700;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Unbounded";
+  src: url("/fonts/unbounded.ttf") format("truetype");
+  font-weight: 400 700;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Unbounded";
+  src: url("/fonts/unbounded_extrabold.ttf") format("truetype");
+  font-weight: 800;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Cairo";
+  src: url("/fonts/cairo.ttf") format("truetype");
+  font-weight: 400 600;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Cairo";
+  src: url("/fonts/cairo_bold.ttf") format("truetype");
+  font-weight: 700;
+  font-display: swap;
+}
+
+:root {
+  --zen-bg: #121212;
+  --zen-bg-rail: #1C1A17;
+  --zen-bg-card: #1E1E1E;
+  --zen-bg-card-focused: #2A2A2A;
+  --zen-bg-card-active: #333333;
+  --zen-border: #2C2C2C;
+  --zen-border-subtle: #2B2823;
+  --zen-text-primary: #F4F1EA;
+  --zen-text-secondary: #9E9B93;
+  --zen-text-muted: #7A7872;
+  --zen-gold: #D4AF37;
+  --zen-gold-surface: #262215;
+  --zen-gold-subtle: rgba(212, 175, 55, 0.10);
+  --zen-gold-glow: rgba(212, 175, 55, 0.25);
+  --zen-bronze: #8C6D33;
+  --zen-focus-highlight: rgba(212, 175, 55, 0.20);
+  --zen-danger: #E05353;
+  --zen-danger-surface: #2D1818;
+  --zen-input-bg: #131210;
+  --zen-input-bg-focused: #24211D;
+  --zen-splash-bg: #131210;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--zen-bg);
+  color: var(--zen-text-primary);
+  font-family: "Plus Jakarta Sans", "Cairo", system-ui, -apple-system, sans-serif;
+  overflow: hidden;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-display {
+  font-family: "Unbounded", "Plus Jakarta Sans", sans-serif;
+}
+
+.font-arabic {
+  font-family: "Cairo", "Plus Jakarta Sans", sans-serif;
+}
+
+/* Smooth LG webOS D-pad Focus System */
+[data-focusable="true"] {
+  outline: none;
+  transition:
+    transform 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    color 160ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform;
+}
+
+[data-focusable="true"][data-focused="true"],
+[data-focusable="true"]:focus-visible {
+  border-color: var(--zen-gold) !important;
+  box-shadow: 0 0 0 2px var(--zen-gold), 0 10px 28px rgba(0, 0, 0, 0.55), 0 0 22px var(--zen-gold-glow);
+  transform: scale(1.02);
+  z-index: 20;
+}
+
+[data-focusable="true"][data-focused="true"][data-focus-scale="subtle"],
+[data-focusable="true"]:focus-visible[data-focus-scale="subtle"] {
+  transform: scale(1.008);
+  box-shadow: 0 0 0 1.5px var(--zen-gold), 0 8px 20px rgba(0, 0, 0, 0.45);
+}
+
+[data-focusable="true"][data-focused="true"][data-focus-scale="none"],
+[data-focusable="true"]:focus-visible[data-focus-scale="none"] {
+  transform: none;
+  box-shadow: 0 0 0 1.5px var(--zen-gold), 0 0 18px var(--zen-gold-glow);
+}
+
+input[data-focusable="true"][data-focused="true"],
+input[data-focusable="true"]:focus {
+  background-color: var(--zen-input-bg-focused);
+  border-color: var(--zen-gold) !important;
+  box-shadow: 0 0 0 1.5px var(--zen-gold), 0 0 14px var(--zen-gold-glow);
+  transform: none;
+}
+
+/* Custom TV scrollbar (subtle Obsidian Gold) */
+.zen-scroll {
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #363228 transparent;
+}
+.zen-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.zen-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.zen-scroll::-webkit-scrollbar-thumb {
+  background-color: #363228;
+  border-radius: 9999px;
+}
+.zen-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: var(--zen-bronze);
+}
+
+.zen-no-scrollbar {
+  scrollbar-width: none;
+}
+.zen-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+@keyframes zenFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.zen-fade-in {
+  animation: zenFadeIn 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-focusable="true"],
+  .zen-fade-in {
+    animation: none !important;
+    transition: none !important;
+  }
+}

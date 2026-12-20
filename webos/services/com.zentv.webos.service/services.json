@@ -1,0 +1,10 @@
+{
+  "id": "com.zentv.webos.service",
+  "description": "ZenTV StalkerHek HLS Proxy Service",
+  "services": [
+    {
+      "name": "com.zentv.webos.service",
+      "description": "Local Stalker Portal & StalkerHek HLS proxy for Web Player and LG Hardware Player"
+    }
+  ]
+}

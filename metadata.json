@@ -1,0 +1,6 @@
+{
+  "name": "ZenTV webOS",
+  "description": "ZenTV ported for LG webOS TVs with Stalker Portal browsing, Live TV/Movies/Shows playback, StalkerHek HLS proxy, HLS mode, dual Web & LG Hardware players, and D-pad remote navigation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

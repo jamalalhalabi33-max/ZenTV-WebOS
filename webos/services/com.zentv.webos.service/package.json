@@ -1,0 +1,6 @@
+{
+  "name": "com.zentv.webos.service",
+  "version": "1.0.0",
+  "description": "Bundled local Stalker Portal, StalkerHek HLS proxy, and HLS Mode resolver service for ZenTV webOS",
+  "main": "service.js"
+}

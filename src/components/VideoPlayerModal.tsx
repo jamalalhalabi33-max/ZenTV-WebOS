@@ -1,0 +1,649 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import Hls from 'hls.js';
+import {
+  ArrowLeft,
+  ChevronDown,
+  ChevronUp,
+  Cpu,
+  Globe,
+  Loader2,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  RotateCw,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import type {
+  AppSettings,
+  PlayerEngine,
+  ResolvedStreamInfo,
+  StalkerMediaItem,
+  StalkerPortal,
+} from '../types';
+import { destroyProxySession, resolveStream } from '../lib/api';
+import { focusFirstInScope, isBackEvent, WEBOS_KEYCODES } from '../lib/dpad';
+
+interface VideoPlayerModalProps {
+  portal: StalkerPortal;
+  item: StalkerMediaItem;
+  playlist?: StalkerMediaItem[];
+  settings: AppSettings;
+  onUpdatePortal: (portal: StalkerPortal) => void;
+  onSwitchItem: (item: StalkerMediaItem) => void;
+  onSwitchEngine: (engine: PlayerEngine) => void;
+  onClose: () => void;
+}
+
+function formatTime(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '00:00';
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = Math.floor(sec % 60);
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
+  portal,
+  item,
+  playlist = [],
+  settings,
+  onUpdatePortal,
+  onSwitchItem,
+  onSwitchEngine,
+  onClose,
+}) => {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const hideTimerRef = useRef<number | null>(null);
+  const activeSessionRef = useRef<string | undefined>(undefined);
+
+  const [activeEngine, setActiveEngine] = useState<PlayerEngine>(settings.playerEngine);
+  const [streamInfo, setStreamInfo] = useState<ResolvedStreamInfo | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [buffering, setBuffering] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const [attemptSeq, setAttemptSeq] = useState(0);
+
+  const isLive = item.mediaType === 'itv';
+
+  const currentIdx = playlist.findIndex((p) => p.id === item.id && p.cmd === item.cmd);
+  const canSwitchPrev = isLive && currentIdx > 0;
+  const canSwitchNext = isLive && currentIdx >= 0 && currentIdx < playlist.length - 1;
+
+  const scheduleHideControls = useCallback(() => {
+    if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+    setControlsVisible(true);
+    hideTimerRef.current = window.setTimeout(() => {
+      setControlsVisible(false);
+    }, 4500);
+  }, []);
+
+  const cleanupPlayback = useCallback(async () => {
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+    const video = videoRef.current;
+    if (video) {
+      video.pause();
+      while (video.firstChild) video.removeChild(video.firstChild);
+      video.removeAttribute('src');
+      video.load();
+    }
+    if (activeSessionRef.current) {
+      const sid = activeSessionRef.current;
+      activeSessionRef.current = undefined;
+      await destroyProxySession(sid, settings);
+    }
+  }, [settings]);
+
+  // Sync engine toggle from Settings if updated
+  useEffect(() => {
+    setActiveEngine(settings.playerEngine);
+  }, [settings.playerEngine]);
+
+  // Resolve stream link through StalkerHek / HLS Mode backend
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    setStreamInfo(null);
+
+    const run = async () => {
+      await cleanupPlayback();
+      try {
+        const resolved = await resolveStream(
+          {
+            portal,
+            mediaType: item.mediaType,
+            cmd: item.cmd,
+            seriesNumber: item.seriesNumber,
+            streamId: item.streamId,
+          },
+          settings
+        );
+        if (cancelled) {
+          await destroyProxySession(resolved.sessionId, settings);
+          return;
+        }
+        activeSessionRef.current = resolved.sessionId;
+        setStreamInfo(resolved);
+        if (resolved.portalToken && resolved.portalToken !== portal.lastToken) {
+          onUpdatePortal({ ...portal, lastToken: resolved.portalToken });
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Unable to resolve stream link.');
+          setLoading(false);
+        }
+      }
+    };
+
+    void run();
+    return () => {
+      cancelled = true;
+      void cleanupPlayback();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [item.id, item.cmd, item.seriesNumber, attemptSeq, settings.stalkerhekEnabled, settings.hlsModeEnabled]);
+
+  // Attach resolved URL to Web Player (hls.js) OR LG Hardware Player (native webOS mediaOption)
+  useEffect(() => {
+    if (!streamInfo || !videoRef.current) return;
+    const video = videoRef.current;
+    let cancelled = false;
+
+    const attach = () => {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+      while (video.firstChild) video.removeChild(video.firstChild);
+      video.removeAttribute('src');
+
+      setError(null);
+      setBuffering(true);
+
+      const url = streamInfo.playUrl;
+      const isHls = streamInfo.streamKind === 'hls' || /\.m3u8?(\?|$)/i.test(url);
+
+      if (activeEngine === 'lg-hardware') {
+        // LG webOS Hardware Media Pipeline via native <video> + mediaOption JSON hint
+        const mediaOption = encodeURIComponent(
+          JSON.stringify({
+            option: {
+              adaptiveStreaming: {
+                audioOnly: false,
+                seamlessPlay: true,
+              },
+              transmission: {
+                playTime: { start: 0 },
+              },
+            },
+          })
+        );
+        const mimeType = isHls
+          ? `application/vnd.apple.mpegurl;mediaOption=${mediaOption}`
+          : streamInfo.streamKind === 'mpegts'
+            ? `video/mp2t;mediaOption=${mediaOption}`
+            : 'video/mp4';
+
+        const sourceEl = document.createElement('source');
+        sourceEl.src = url;
+        sourceEl.type = mimeType;
+        video.appendChild(sourceEl);
+        video.load();
+        void video
+          .play()
+          .then(() => {
+            if (!cancelled) {
+              setLoading(false);
+              setBuffering(false);
+              setIsPlaying(true);
+            }
+          })
+          .catch(() => {
+            if (!cancelled) {
+              setLoading(false);
+              // On desktop browsers that lack native HLS decoding, hint clearly
+              if (isHls && !video.canPlayType('application/vnd.apple.mpegurl')) {
+                setError(
+                  'LG Hardware Player uses native webOS HLS decoding on TV. Switch to Web Player for browser playback.'
+                );
+              }
+            }
+          });
+        return;
+      }
+
+      // Web Player mode (hls.js for HLS, direct HTML5 video for MP4/MKV/TS)
+      if (isHls && Hls.isSupported()) {
+        const hls = new Hls({
+          enableWorker: true,
+          lowLatencyMode: isLive,
+          backBufferLength: isLive ? 30 : 90,
+          maxBufferLength: isLive ? 18 : 45,
+          manifestLoadingMaxRetry: 4,
+          levelLoadingMaxRetry: 4,
+          fragLoadingMaxRetry: 6,
+          startLevel: -1,
+        });
+        hlsRef.current = hls;
+        hls.loadSource(url);
+        hls.attachMedia(video);
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          if (cancelled) return;
+          setLoading(false);
+          void video.play().catch(() => {});
+        });
+        hls.on(Hls.Events.ERROR, (_evt, data) => {
+          if (cancelled || !data.fatal) return;
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+            hls.startLoad();
+          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+            hls.recoverMediaError();
+          } else {
+            setError('Playback interrupted. Retry or switch player engine.');
+            setLoading(false);
+            setBuffering(false);
+          }
+        });
+      } else {
+        video.src = url;
+        video.load();
+        void video
+          .play()
+          .then(() => {
+            if (!cancelled) {
+              setLoading(false);
+              setBuffering(false);
+              setIsPlaying(true);
+            }
+          })
+          .catch(() => {
+            if (!cancelled) {
+              setLoading(false);
+              setError('This stream format requires the LG Hardware Player on TV or HLS Mode enabled.');
+            }
+          });
+      }
+    };
+
+    attach();
+    return () => {
+      cancelled = true;
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+    };
+  }, [streamInfo, activeEngine, isLive]);
+
+  // Wake OSD on focus and handle LG webOS remote keys (Play/Pause/Seek/ChUp/ChDown/Back)
+  useEffect(() => {
+    scheduleHideControls();
+    window.setTimeout(() => focusFirstInScope('[data-player-primary="true"]'), 60);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      scheduleHideControls();
+      if (isBackEvent(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+        return;
+      }
+      if (e.keyCode === WEBOS_KEYCODES.PLAY || e.keyCode === WEBOS_KEYCODES.PAUSE || e.key === ' ') {
+        const video = videoRef.current;
+        if (!video) return;
+        if (video.paused) {
+          void video.play().catch(() => {});
+        } else {
+          video.pause();
+        }
+        return;
+      }
+      if (e.keyCode === WEBOS_KEYCODES.STOP) {
+        onClose();
+        return;
+      }
+      if (e.keyCode === WEBOS_KEYCODES.REWIND && !isLive && videoRef.current) {
+        videoRef.current.currentTime = Math.max(0, videoRef.current.currentTime - 10);
+        return;
+      }
+      if (e.keyCode === WEBOS_KEYCODES.FAST_FORWARD && !isLive && videoRef.current) {
+        videoRef.current.currentTime = Math.min(duration || 999999, videoRef.current.currentTime + 10);
+        return;
+      }
+      if ((e.keyCode === WEBOS_KEYCODES.CH_UP || e.key === 'PageUp') && canSwitchPrev) {
+        onSwitchItem(playlist[currentIdx - 1]);
+        return;
+      }
+      if ((e.keyCode === WEBOS_KEYCODES.CH_DOWN || e.key === 'PageDown') && canSwitchNext) {
+        onSwitchItem(playlist[currentIdx + 1]);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+    };
+  }, [scheduleHideControls, onClose, isLive, duration, canSwitchPrev, canSwitchNext, playlist, currentIdx, onSwitchItem]);
+
+  const togglePlay = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (video.paused) {
+      void video.play().catch(() => {});
+    } else {
+      video.pause();
+    }
+    scheduleHideControls();
+  };
+
+  const toggleMute = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.muted = !video.muted;
+    setIsMuted(video.muted);
+    scheduleHideControls();
+  };
+
+  const seekBy = (delta: number) => {
+    const video = videoRef.current;
+    if (!video || isLive) return;
+    video.currentTime = Math.max(0, Math.min(duration || Infinity, video.currentTime + delta));
+    scheduleHideControls();
+  };
+
+  const handleEngineSwap = () => {
+    const next: PlayerEngine = activeEngine === 'web' ? 'lg-hardware' : 'web';
+    setActiveEngine(next);
+    onSwitchEngine(next);
+    setError(null);
+    scheduleHideControls();
+  };
+
+  const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
+
+  return (
+    <div
+      data-focus-scope="modal"
+      className="fixed inset-0 z-50 flex flex-col bg-black text-[#F4F1EA]"
+      onMouseMove={scheduleHideControls}
+    >
+      <video
+        ref={videoRef}
+        playsInline
+        autoPlay
+        className="h-full w-full bg-black object-contain"
+        onPlay={() => {
+          setIsPlaying(true);
+          setBuffering(false);
+          setLoading(false);
+        }}
+        onPause={() => setIsPlaying(false)}
+        onWaiting={() => setBuffering(true)}
+        onPlaying={() => {
+          setBuffering(false);
+          setLoading(false);
+        }}
+        onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+        onDurationChange={(e) => setDuration(e.currentTarget.duration || 0)}
+        onError={() => {
+          if (!loading) {
+            setError('Could not play this stream with the active player engine.');
+            setBuffering(false);
+          }
+        }}
+      />
+
+      {/* Loading / Buffering Overlay */}
+      {(loading || buffering) && !error && (
+        <div className="pointer-events-none fixed inset-0 flex flex-col items-center justify-center gap-4 bg-black/30">
+          <div className="flex h-16 w-16 items-center justify-center rounded-2xl border border-[#D4AF37]/30 bg-[#181612]/90">
+            <Loader2 className="h-8 w-8 animate-spin text-[#D4AF37]" />
+          </div>
+          <div className="text-center">
+            <p className="text-base font-semibold text-[#F4F1EA]">
+              {loading ? 'Resolving stream…' : 'Buffering…'}
+            </p>
+            <p className="mt-1 text-xs text-[#9E9B93]">
+              {activeEngine === 'lg-hardware' ? 'LG Hardware Player' : 'Web Player'}
+              {' · '}
+              {settings.stalkerhekEnabled ? 'Stalkerhek On' : 'Direct'}
+              {' · '}
+              {settings.hlsModeEnabled ? 'HLS Mode On' : 'Native Format'}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Error Overlay */}
+      {error && (
+        <div className="fixed inset-0 z-20 flex items-center justify-center bg-black/80 p-8">
+          <div className="w-full max-w-lg rounded-2xl border border-[#2B2823] bg-[#191714] p-7 text-center shadow-2xl">
+            <p className="font-display text-lg font-semibold text-[#F4F1EA]">Couldn&apos;t play this stream</p>
+            <p className="mt-2 text-sm leading-relaxed text-[#9E9B93]">{error}</p>
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+              <button
+                type="button"
+                data-focusable="true"
+                data-focus-scale="subtle"
+                onClick={() => setAttemptSeq((n) => n + 1)}
+                className="flex items-center gap-2 rounded-xl border border-[#D4AF37] bg-[#D4AF37] px-5 py-2.5 text-sm font-bold text-[#121212]"
+              >
+                <RefreshCw className="h-4 w-4" />
+                Retry
+              </button>
+              <button
+                type="button"
+                data-focusable="true"
+                data-focus-scale="subtle"
+                onClick={handleEngineSwap}
+                className="flex items-center gap-2 rounded-xl border border-[#2C2C2C] bg-[#1E1E1E] px-5 py-2.5 text-sm font-medium text-[#F4F1EA]"
+              >
+                {activeEngine === 'web' ? <Cpu className="h-4 w-4 text-[#D4AF37]" /> : <Globe className="h-4 w-4 text-[#D4AF37]" />}
+                Use {activeEngine === 'web' ? 'LG Hardware' : 'Web Player'}
+              </button>
+              <button
+                type="button"
+                data-focusable="true"
+                data-focus-scale="subtle"
+                onClick={onClose}
+                className="rounded-xl border border-[#2C2C2C] bg-[#1E1E1E] px-5 py-2.5 text-sm font-medium text-[#9E9B93]"
+              >
+                Back
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Top Scrim & Bar */}
+      <div
+        className={`fixed inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/90 via-black/55 to-transparent px-10 pb-12 pt-8 transition-opacity duration-200 ${
+          controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+        }`}
+      >
+        <div className="flex items-center gap-4">
+          <button
+            type="button"
+            data-focusable="true"
+            data-focus-scale="subtle"
+            onClick={onClose}
+            aria-label="Back"
+            className="flex h-12 w-12 items-center justify-center rounded-xl border border-[#2C2C2C] bg-[#191714]/85 text-[#F4F1EA]"
+          >
+            <ArrowLeft className="h-5 w-5" />
+          </button>
+          <div>
+            <h1 className="font-display text-xl font-semibold text-[#F4F1EA]">{item.name}</h1>
+            <div className="mt-1 flex items-center gap-2 text-xs text-[#9E9B93]">
+              <span>{portal.name}</span>
+              <span aria-hidden="true">·</span>
+              <span>{isLive ? 'Live TV' : item.mediaType === 'vod' ? 'Movie' : 'Show'}</span>
+              <span aria-hidden="true">·</span>
+              <span>{activeEngine === 'lg-hardware' ? 'LG Hardware Player' : 'Web Player'}</span>
+              {streamInfo?.hlsStrategy && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-[#D4AF37]">
+                    {streamInfo.streamKind.toUpperCase()} ({streamInfo.hlsStrategy})
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            data-focusable="true"
+            data-focus-scale="subtle"
+            onClick={handleEngineSwap}
+            className="flex items-center gap-2 rounded-xl border border-[#2C2C2C] bg-[#191714]/85 px-4 py-2.5 text-sm font-medium text-[#F4F1EA]"
+          >
+            {activeEngine === 'lg-hardware' ? (
+              <Cpu className="h-4 w-4 text-[#D4AF37]" />
+            ) : (
+              <Globe className="h-4 w-4 text-[#D4AF37]" />
+            )}
+            <span>{activeEngine === 'lg-hardware' ? 'LG Hardware' : 'Web Player'}</span>
+          </button>
+          <button
+            type="button"
+            data-focusable="true"
+            data-focus-scale="subtle"
+            onClick={() => setAttemptSeq((n) => n + 1)}
+            aria-label="Reload stream"
+            className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#2C2C2C] bg-[#191714]/85 text-[#F4F1EA]"
+          >
+            <RefreshCw className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Bottom Scrim & Transport Controls */}
+      <div
+        className={`fixed inset-x-0 bottom-0 bg-gradient-to-t from-black/92 via-black/60 to-transparent px-10 pb-8 pt-14 transition-opacity duration-200 ${
+          controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+        }`}
+      >
+        {!isLive && duration > 0 && (
+          <div className="mb-4 flex items-center gap-4">
+            <span className="w-16 text-right font-mono text-xs tabular-nums text-[#F4F1EA]">
+              {formatTime(currentTime)}
+            </span>
+            <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-white/20">
+              <div
+                className="h-full bg-[#D4AF37] transition-all duration-150"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+            <span className="w-16 font-mono text-xs tabular-nums text-[#9E9B93]">
+              {formatTime(duration)}
+            </span>
+          </div>
+        )}
+
+        <div className="flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              data-focusable="true"
+              data-player-primary="true"
+              data-focus-scale="subtle"
+              onClick={togglePlay}
+              className="flex h-12 items-center gap-2 rounded-xl border border-[#D4AF37] bg-[#D4AF37] px-6 text-sm font-bold text-[#121212]"
+            >
+              {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+              <span>{isPlaying ? 'Pause' : 'Play'}</span>
+            </button>
+
+            {!isLive && (
+              <>
+                <button
+                  type="button"
+                  data-focusable="true"
+                  data-focus-scale="subtle"
+                  onClick={() => seekBy(-10)}
+                  aria-label="Rewind 10 seconds"
+                  className="flex h-12 items-center gap-1.5 rounded-xl border border-[#2C2C2C] bg-[#191714]/85 px-4 text-sm font-medium text-[#F4F1EA]"
+                >
+                  <RotateCcw className="h-4 w-4" />
+                  <span className="tabular-nums">10s</span>
+                </button>
+                <button
+                  type="button"
+                  data-focusable="true"
+                  data-focus-scale="subtle"
+                  onClick={() => seekBy(10)}
+                  aria-label="Forward 10 seconds"
+                  className="flex h-12 items-center gap-1.5 rounded-xl border border-[#2C2C2C] bg-[#191714]/85 px-4 text-sm font-medium text-[#F4F1EA]"
+                >
+                  <span className="tabular-nums">10s</span>
+                  <RotateCw className="h-4 w-4" />
+                </button>
+              </>
+            )}
+
+            {isLive && playlist.length > 1 && (
+              <>
+                <button
+                  type="button"
+                  data-focusable="true"
+                  data-focus-scale="subtle"
+                  disabled={!canSwitchPrev}
+                  onClick={() => canSwitchPrev && onSwitchItem(playlist[currentIdx - 1])}
+                  className="flex h-12 items-center gap-1.5 rounded-xl border border-[#2C2C2C] bg-[#191714]/85 px-4 text-sm font-medium text-[#F4F1EA] disabled:opacity-35"
+                >
+                  <ChevronUp className="h-4 w-4" />
+                  <span>Prev Ch</span>
+                </button>
+                <button
+                  type="button"
+                  data-focusable="true"
+                  data-focus-scale="subtle"
+                  disabled={!canSwitchNext}
+                  onClick={() => canSwitchNext && onSwitchItem(playlist[currentIdx + 1])}
+                  className="flex h-12 items-center gap-1.5 rounded-xl border border-[#2C2C2C] bg-[#191714]/85 px-4 text-sm font-medium text-[#F4F1EA] disabled:opacity-35"
+                >
+                  <ChevronDown className="h-4 w-4" />
+                  <span>Next Ch</span>
+                </button>
+              </>
+            )}
+          </div>
+
+          <div className="flex items-center gap-3">
+            <div className="hidden items-center gap-2 text-xs text-[#9E9B93] md:flex">
+              <span>{settings.stalkerhekEnabled ? 'Stalkerhek Proxy' : 'Direct Link'}</span>
+              <span aria-hidden="true">·</span>
+              <span>{settings.hlsModeEnabled ? 'HLS Mode' : 'Standard'}</span>
+            </div>
+            <button
+              type="button"
+              data-focusable="true"
+              data-focus-scale="subtle"
+              onClick={toggleMute}
+              aria-label={isMuted ? 'Unmute' : 'Mute'}
+              className="flex h-12 w-12 items-center justify-center rounded-xl border border-[#2C2C2C] bg-[#191714]/85 text-[#F4F1EA]"
+            >
+              {isMuted ? <VolumeX className="h-5 w-5 text-[#E05353]" /> : <Volume2 className="h-5 w-5" />}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

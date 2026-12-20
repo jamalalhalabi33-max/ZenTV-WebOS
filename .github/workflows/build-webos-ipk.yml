@@ -1,0 +1,96 @@
+name: Build LG webOS IPK
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-ipk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Setup Python (for exact webOS icon & splash sizing)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Pillow
+        run: python -m pip install --upgrade pip pillow
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build web app bundle
+        run: npm run build
+
+      - name: Install webOS CLI (@webos-tools/cli)
+        run: npm install -g @webos-tools/cli
+
+      - name: Assemble webOS app & bundled StalkerHek Luna service
+        run: |
+          rm -rf webos-build
+          mkdir -p webos-build/app webos-build/services webos-build/out
+          cp -r dist/* webos-build/app/
+          cp webos/appinfo.json webos-build/app/
+          cp -r webos/services/com.zentv.webos.service webos-build/services/
+
+      - name: Generate exact LG webOS icons (80x80, 130x130) & 1920x1080 splash
+        run: |
+          python - <<'PY'
+          from PIL import Image
+          from pathlib import Path
+
+          root = Path(".")
+          app_dir = root / "webos-build" / "app"
+
+          icon_src = Image.open(root / "public/brand/zentv-icon.png").convert("RGBA")
+          for size, name in [(80, "icon.png"), (130, "largeIcon.png")]:
+              canvas = Image.new("RGBA", (size, size), (28, 26, 23, 255))
+              pad = int(size * 0.12)
+              fg = icon_src.copy()
+              fg.thumbnail((size - pad * 2, size - pad * 2), Image.LANCZOS)
+              canvas.paste(fg, ((size - fg.width) // 2, (size - fg.height) // 2), fg)
+              canvas.save(app_dir / name, "PNG")
+
+          splash_bg = Image.new("RGBA", (1920, 1080), (19, 18, 16, 255))
+          logo = Image.open(root / "public/brand/zentv-logo.png").convert("RGBA")
+          logo.thumbnail((680, 320), Image.LANCZOS)
+          splash_bg.paste(logo, ((1920 - logo.width) // 2, (1080 - logo.height) // 2), logo)
+          splash_bg.convert("RGB").save(app_dir / "splashBackground.png", "PNG")
+          PY
+
+      - name: Package .ipk with ares-package
+        run: |
+          ares-package \
+            webos-build/app \
+            webos-build/services/com.zentv.webos.service \
+            --outdir webos-build/out
+          ls -lh webos-build/out/*.ipk
+
+      - name: Upload .ipk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zentv-lg-webos-ipk
+          path: webos-build/out/*.ipk
+          if-no-files-found: error
+
+      - name: Attach .ipk to GitHub Release (on tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: webos-build/out/*.ipk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
