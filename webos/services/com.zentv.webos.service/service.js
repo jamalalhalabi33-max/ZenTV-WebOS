@@ -287,20 +287,59 @@ function fetchJson(targetUrl, headers) {
   });
 }
 
+const STB_MODEL_ORDER = ['MAG420', 'MAG424', 'MAG322', 'MAG254', 'MAG250'];
+
+function getStbFallbackOrder(preferred) {
+  const clean = String(preferred || '').trim().toUpperCase().replace(/[\s-]/g, '');
+  const list = [];
+  if (clean && STB_PROFILES[clean]) list.push(STB_PROFILES[clean]);
+  STB_MODEL_ORDER.forEach(function (m) {
+    if (m !== clean && STB_PROFILES[m]) list.push(STB_PROFILES[m]);
+  });
+  return list;
+}
+
+function detectHintedModel(profJs) {
+  const fields = [profJs.stb_type, profJs.default_stb_type, profJs.model, profJs.allowed_stb_types];
+  for (let i = 0; i < fields.length; i++) {
+    const raw = fields[i];
+    const txt = Array.isArray(raw) ? raw.join(' ') : String(raw || '');
+    const upper = txt.toUpperCase();
+    for (let j = 0; j < STB_MODEL_ORDER.length; j++) {
+      if (upper.indexOf(STB_MODEL_ORDER[j]) !== -1) return STB_MODEL_ORDER[j];
+    }
+  }
+  return null;
+}
+
 function authenticatePortal(portal) {
   const mac = normalizeMac(portal.macAddress);
   if (!mac) return Promise.reject(new Error('Invalid MAC address'));
   const candidates = buildEndpointCandidates(portal.portalUrl, portal.endpointUrl);
   const serialNumber = portal.serialNumber || deriveSerial(mac);
   const deviceId = portal.deviceId || deriveDeviceId(mac);
-  const profile = getStbProfile(portal.stbModel);
+  const profiles = getStbFallbackOrder(portal.stbModel);
 
-  let idx = 0;
-  function tryNext(lastErr) {
-    if (idx >= candidates.length) {
-      return Promise.reject(lastErr || new Error('Could not reach portal endpoint'));
+  let epIdx = 0;
+  let profIdx = 0;
+  let endpointResponded = false;
+  let fallbackResult = null;
+  let lastError = new Error('Could not reach portal endpoint');
+
+  function step() {
+    if (epIdx >= candidates.length) {
+      return fallbackResult ? Promise.resolve(fallbackResult) : Promise.reject(lastError);
     }
-    const endpoint = candidates[idx++];
+    if (profIdx >= profiles.length) {
+      if (fallbackResult) return Promise.resolve(fallbackResult);
+      epIdx++;
+      profIdx = 0;
+      endpointResponded = false;
+      return step();
+    }
+
+    const endpoint = candidates[epIdx];
+    const profile = profiles[profIdx++];
     const cand = Object.assign({}, portal, {
       endpointUrl: endpoint,
       macAddress: mac,
@@ -309,27 +348,95 @@ function authenticatePortal(portal) {
       stbModel: profile.model,
     });
     const hsUrl = endpoint + '?type=stb&action=handshake&token=' + encodeURIComponent(portal.lastToken || '') + '&JsHttpRequest=1-xml';
+
     return fetchJson(hsUrl, buildPortalHeaders(cand, portal.lastToken || ''))
       .then(function (hs) {
+        endpointResponded = true;
         const token = String((hs && hs.js && hs.js.token) || portal.lastToken || '').trim();
-        if (!token) return tryNext(new Error('Portal returned empty token'));
+        if (!token) {
+          lastError = new Error('Portal returned empty token');
+          return step();
+        }
         cand.lastToken = token;
-        return { portal: cand, endpointUrl: endpoint, token: token, stbModel: profile.model, watchdogTimeoutSec: 25 };
+
+        const metrics = encodeURIComponent(JSON.stringify({
+          mac: mac,
+          sn: serialNumber,
+          type: 'STB',
+          model: profile.model,
+          uid: '',
+          random: crypto.randomBytes(8).toString('hex'),
+        }));
+        const profUrl =
+          endpoint + '?type=stb&action=get_profile&hd=1&ver=' + encodeURIComponent(profile.imageDescription) +
+          '&num_banks=2&sn=' + encodeURIComponent(serialNumber) + '&stb_type=' + profile.model +
+          '&image_version=' + profile.imageVersion + '&video_out=hdmi&device_id=' + encodeURIComponent(deviceId) +
+          '&device_id2=' + encodeURIComponent(deriveDeviceId(mac, '_2')) + '&signature=&auth_second_step=1' +
+          '&hw_version=' + profile.hwVersion + '&not_valid_token=0&client_type=STB&hw_version_2=' + profile.hwVersion +
+          '&timestamp=' + Math.floor(Date.now() / 1000) + '&api_signature=' + profile.apiSignature +
+          '&metrics=' + metrics + '&JsHttpRequest=1-xml';
+
+        return fetchJson(profUrl, buildPortalHeaders(cand, token))
+          .then(function (profResp) {
+            const profJs = (profResp && profResp.js && typeof profResp.js === 'object') ? profResp.js : {};
+            const wt = Number(profJs.watchdog_timeout || 25);
+            const watchdogTimeoutSec = (isFinite(wt) && wt >= 10 && wt <= 180) ? Math.round(wt) : 25;
+            const hasData = Boolean(profJs.id || profJs.mac || profJs.watchdog_timeout || profJs.status === 0 || profJs.status === '0' || profJs.status === 1 || profJs.status === '1');
+            const detected = (hasData && !profJs.msg && detectHintedModel(profJs)) || profile.model;
+            cand.stbModel = detected;
+            const resObj = { portal: cand, endpointUrl: endpoint, token: token, stbModel: detected, watchdogTimeoutSec: watchdogTimeoutSec };
+            if (hasData && !profJs.msg) {
+              return resObj;
+            }
+            if (!fallbackResult) fallbackResult = resObj;
+            return step();
+          })
+          .catch(function () {
+            if (!fallbackResult) {
+              fallbackResult = { portal: cand, endpointUrl: endpoint, token: token, stbModel: profile.model, watchdogTimeoutSec: 25 };
+            }
+            return step();
+          });
       })
       .catch(function (err) {
-        return tryNext(err);
+        lastError = err || lastError;
+        if (!endpointResponded && /ENOTFOUND|ECONNREFUSED|timed out|HTTP 404|HTTP 405|Unexpected token/i.test(String(lastError.message || lastError))) {
+          profIdx = profiles.length;
+        }
+        return step();
       });
   }
-  return tryNext(null);
+
+  return step();
+}
+
+function revertToTsIfLivePlay(rawUrl) {
+  if (rawUrl.toLowerCase().indexOf('/play/live.php') === -1) return rawUrl;
+  const qIdx = rawUrl.indexOf('?');
+  if (qIdx < 0) return rawUrl;
+  const base = rawUrl.slice(0, qIdx);
+  const query = rawUrl.slice(qIdx + 1);
+  let changed = false;
+  const rebuilt = query.split('&').filter(Boolean).map(function (seg) {
+    const eq = seg.indexOf('=');
+    const k = eq >= 0 ? seg.slice(0, eq) : seg;
+    const v = eq >= 0 ? seg.slice(eq + 1) : '';
+    if (k.toLowerCase() === 'extension' && (v.toLowerCase() === 'm3u8' || v.toLowerCase() === 'hls')) {
+      changed = true;
+      return k + '=ts';
+    }
+    return seg;
+  });
+  return changed ? base + '?' + rebuilt.join('&') : rawUrl;
+}
+
+function isValidM3u8(text) {
+  const cleaned = String(text || '').replace(/^\uFEFF/, '').trim();
+  return /^#EXTM3U/i.test(cleaned) || /#EXT-X-TARGETDURATION|#EXT-X-STREAM-INF|#EXTINF:/i.test(cleaned);
 }
 
 function createStreamLink(portal, mediaType, cmd, seriesNumber, streamId, preferM3u8) {
-  const ready = portal.lastToken && portal.endpointUrl
-    ? Promise.resolve({ portal: portal })
-    : authenticatePortal(portal);
-
-  return ready.then(function (auth) {
-    const p = auth.portal;
+  function attempt(p) {
     const qp = [
       'type=' + encodeURIComponent(mediaType === 'series' ? 'vod' : mediaType),
       'action=create_link',
@@ -355,11 +462,40 @@ function createStreamLink(portal, mediaType, cmd, seriesNumber, streamId, prefer
       if (mediaType === 'itv') cleaned = repairPlayUrl(cleaned, p.macAddress, streamId || '', Boolean(preferM3u8));
       return { url: cleaned, portal: p };
     });
+  }
+
+  const ready = portal.lastToken && portal.endpointUrl
+    ? Promise.resolve({ portal: portal })
+    : authenticatePortal(portal);
+
+  return ready.then(function (auth) {
+    return attempt(auth.portal).catch(function (firstErr) {
+      return authenticatePortal(auth.portal).then(function (refreshed) {
+        return attempt(refreshed.portal);
+      }).catch(function () {
+        const stripped = cleanCmd(cmd);
+        if (/^https?:\/\//i.test(stripped) && stripped.indexOf('localhost/ch/') === -1) {
+          const fallbackUrl = mediaType === 'itv'
+            ? repairPlayUrl(stripped, auth.portal.macAddress, streamId || '', Boolean(preferM3u8))
+            : stripped;
+          return { url: fallbackUrl, portal: auth.portal };
+        }
+        throw firstErr;
+      });
+    });
   });
 }
 
 function buildHlsCandidates(rawUrl) {
-  const out = [{ url: rawUrl, strategy: 'original' }];
+  const out = [];
+  const seen = {};
+  function push(url, strategy) {
+    if (!seen[url]) {
+      seen[url] = true;
+      out.push({ url: url, strategy: strategy });
+    }
+  }
+  push(rawUrl, 'original');
   const qIdx = rawUrl.indexOf('?');
   const basePath = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
   const query = qIdx >= 0 ? rawUrl.slice(qIdx + 1) : '';
@@ -377,12 +513,24 @@ function buildHlsCandidates(rawUrl) {
     return basePath + '?' + next.join('&');
   }
 
-  ['extension', 'output', 'format', 'type'].forEach(function (k) {
-    out.push({ url: setParam(k, k === 'type' ? 'hls' : 'm3u8'), strategy: 'param:' + k });
+  ['extension', 'output', 'format', 'type', 'container', 'mode', 'protocol'].forEach(function (k) {
+    const hasKey = pairs.some(function (seg) {
+      const eq = seg.indexOf('=');
+      return (eq >= 0 ? seg.slice(0, eq) : seg).toLowerCase() === k;
+    });
+    if (hasKey) {
+      const vals = (k === 'type' || k === 'mode' || k === 'protocol') ? ['hls', 'm3u8'] : ['m3u8', 'hls'];
+      vals.forEach(function (v) { push(setParam(k, v), 'replace:' + k + '=' + v); });
+    }
   });
   if (/\.ts$/i.test(basePath)) {
-    out.push({ url: basePath.replace(/\.ts$/i, '.m3u8') + (query ? '?' + query : ''), strategy: 'path:.ts->.m3u8' });
+    push(basePath.replace(/\.ts$/i, '.m3u8') + (query ? '?' + query : ''), 'path:.ts->.m3u8');
+  } else if (!/\.m3u8?$/i.test(basePath) && basePath.charAt(basePath.length - 1) !== '/' && !/\.php$/i.test(basePath)) {
+    push(basePath + '.m3u8' + (query ? '?' + query : ''), 'path:+.m3u8');
   }
+  [['extension', 'm3u8'], ['output', 'm3u8'], ['format', 'm3u8'], ['type', 'hls']].forEach(function (kv) {
+    push(setParam(kv[0], kv[1]), 'append:' + kv[0] + '=' + kv[1]);
+  });
   return out;
 }
 
@@ -393,24 +541,45 @@ function probeStreamKind(targetUrl, headers) {
         out.res.resume();
         return resolve({ kind: 'invalid', finalUrl: out.finalUrl });
       }
+      const chunks = [];
+      let total = 0;
       let done = false;
-      out.res.once('data', function (chunk) {
+      function finish(kind) {
+        if (done) return;
         done = true;
-        out.res.destroy();
-        if (chunk.length > 0 && chunk[0] === 0x47 && (chunk.length < 189 || chunk[188] === 0x47)) {
-          return resolve({ kind: 'mpegts', finalUrl: out.finalUrl });
+        clearTimeout(t);
+        try { out.res.destroy(); } catch (_e) {}
+        resolve({ kind: kind, finalUrl: out.finalUrl });
+      }
+      function classify() {
+        const buf = total > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
+        if (buf.length > 0 && buf[0] === 0x47 && (buf.length < 189 || buf[188] === 0x47)) {
+          return 'mpegts';
         }
-        const txt = chunk.slice(0, 512).toString('utf8').replace(/^\uFEFF/, '').trim();
+        const txt = buf.slice(0, 1024).toString('utf8').replace(/^\uFEFF/, '').trim();
         if (/^#EXTM3U|#EXT-X-STREAM-INF|#EXT-X-TARGETDURATION|#EXTINF:/i.test(txt)) {
-          return resolve({ kind: 'hls', finalUrl: out.finalUrl });
+          return 'hls';
         }
-        return resolve({ kind: 'unknown', finalUrl: out.finalUrl });
+        if (/^<!doctype|^<html|^\{/i.test(txt)) return 'invalid';
+        return 'unknown';
+      }
+      const t = setTimeout(function () {
+        finish(classify());
+      }, 4500);
+
+      out.res.on('data', function (chunk) {
+        chunks.push(chunk);
+        total += chunk.length;
+        const k = classify();
+        if (k === 'hls' || k === 'mpegts' || k === 'invalid' || total >= 2048) {
+          finish(k);
+        }
       });
-      out.res.once('end', function () {
-        if (!done) resolve({ kind: 'unknown', finalUrl: out.finalUrl });
+      out.res.on('end', function () {
+        finish(classify());
       });
-      out.res.once('error', function () {
-        if (!done) resolve({ kind: 'invalid', finalUrl: out.finalUrl });
+      out.res.on('error', function () {
+        finish('invalid');
       });
     });
   }).catch(function () {
@@ -425,7 +594,7 @@ function resolveBestStream(rawUrl, portal, mediaType, hlsMode) {
   }
   if (!hlsMode || mediaType !== 'itv') {
     const isHls = /\.m3u8?(\?|$)/i.test(rawUrl);
-    return Promise.resolve({ url: rawUrl, streamKind: isHls ? 'hls' : mediaType === 'itv' ? 'mpegts' : 'file', strategy: 'direct' });
+    return Promise.resolve({ url: rawUrl, streamKind: isHls ? 'hls' : mediaType === 'itv' ? 'mpegts' : 'file', strategy: isHls ? 'direct-m3u8' : 'direct-ts' });
   }
   const headers = buildPortalHeaders(portal, portal.lastToken);
   const origin = extractOrigin(rawUrl);
@@ -436,10 +605,16 @@ function resolveBestStream(rawUrl, portal, mediaType, hlsMode) {
       return a.strategy === cached ? -1 : b.strategy === cached ? 1 : 0;
     });
   }
+  candidates = candidates.slice(0, 7);
   let idx = 0;
+  let confirmedTsUrl = null;
   function next() {
     if (idx >= candidates.length) {
-      return Promise.resolve({ url: rawUrl, streamKind: 'mpegts', strategy: 'fallback-mpegts' });
+      return Promise.resolve({
+        url: confirmedTsUrl || revertToTsIfLivePlay(rawUrl),
+        streamKind: 'mpegts',
+        strategy: 'fallback-mpegts',
+      });
     }
     const c = candidates[idx++];
     return probeStreamKind(c.url, headers).then(function (r) {
@@ -447,6 +622,7 @@ function resolveBestStream(rawUrl, portal, mediaType, hlsMode) {
         hostStrategyCache.set(origin, c.strategy);
         return { url: r.finalUrl, streamKind: 'hls', strategy: c.strategy };
       }
+      if (r.kind === 'mpegts' && !confirmedTsUrl) confirmedTsUrl = r.finalUrl;
       return next();
     });
   }
@@ -456,21 +632,41 @@ function resolveBestStream(rawUrl, portal, mediaType, hlsMode) {
 function rewriteM3u8(text, baseUrl, subPrefix, segPrefix) {
   const lines = text.split(/\r?\n/);
   const out = [];
+  let expectVariant = false;
   for (let i = 0; i < lines.length; i++) {
     const trimmed = lines[i].trim();
     if (!trimmed) { out.push(lines[i]); continue; }
     if (trimmed.charAt(0) === '#') {
-      out.push(trimmed.replace(/URI="([^"]+)"/g, function (m, rawUri) {
+      if (/^#EXT-X-STREAM-INF/i.test(trimmed)) expectVariant = true;
+      out.push(trimmed.replace(/URI="([^"]+)"/g, function (_m, rawUri) {
         const abs = urlMod.resolve(baseUrl, rawUri);
         return 'URI="' + (/\.m3u8?(\?|$)/i.test(abs) ? subPrefix : segPrefix) + encodeURIComponent(abs) + '"';
       }));
     } else {
       const abs = urlMod.resolve(baseUrl, trimmed);
-      const isPl = /\.m3u8?(\?|$)/i.test(abs) || /^#EXT-X-STREAM-INF/i.test(out[out.length - 1] || '');
+      const isPl = expectVariant || /\.m3u8?(\?|$)/i.test(abs);
+      expectVariant = false;
       out.push((isPl ? subPrefix : segPrefix) + encodeURIComponent(abs));
     }
   }
   return out.join('\n');
+}
+
+function refreshSessionLink(session) {
+  if (Date.now() - session.lastRefreshedAt < LINK_REFRESH_COOLDOWN_MS) {
+    return Promise.resolve(false);
+  }
+  return createStreamLink(session.portal, session.mediaType, session.cmd, session.seriesNumber, session.streamId, session.hlsMode)
+    .then(function (linkRes) {
+      return resolveBestStream(linkRes.url, linkRes.portal, session.mediaType, session.hlsMode).then(function (best) {
+        session.portal = linkRes.portal;
+        session.upstreamUrl = best.url;
+        session.streamKind = best.streamKind;
+        session.lastRefreshedAt = Date.now();
+        return true;
+      });
+    })
+    .catch(function () { return false; });
 }
 
 function sendJson(res, status, obj) {
@@ -520,56 +716,77 @@ function startProxyServer() {
 
     if (pathname === '/api/stalker/connect' && req.method === 'POST') {
       return readJsonBody(req)
-        .then(function (b) { return authenticatePortal(b.portal); })
+        .then(function (b) {
+          if (!b || !b.portal) throw new Error('Missing portal configuration');
+          return authenticatePortal(b.portal);
+        })
         .then(function (r) { sendJson(res, 200, r); })
         .catch(function (e) { sendJson(res, 400, { error: e.message }); });
     }
 
     if (pathname === '/api/stalker/categories' && req.method === 'POST') {
       return readJsonBody(req).then(function (b) {
+        if (!b || !b.portal) throw new Error('Missing portal configuration');
         const portal = b.portal;
         const mediaType = b.mediaType || 'itv';
+        const action = mediaType === 'itv' ? 'get_genres' : 'get_categories';
+        function load(p) {
+          return fetchJson(p.endpointUrl + '?type=' + mediaType + '&action=' + action + '&JsHttpRequest=1-xml', buildPortalHeaders(p, p.lastToken))
+            .then(function (json) { return { json: json, portal: p }; });
+        }
         const ready = portal.lastToken && portal.endpointUrl ? Promise.resolve({ portal: portal }) : authenticatePortal(portal);
-        return ready.then(function (auth) {
-          const action = mediaType === 'itv' ? 'get_genres' : 'get_categories';
-          const u = auth.portal.endpointUrl + '?type=' + mediaType + '&action=' + action + '&JsHttpRequest=1-xml';
-          return fetchJson(u, buildPortalHeaders(auth.portal, auth.portal.lastToken)).then(function (json) {
-            const list = Array.isArray(json.js) ? json.js : [];
+        return ready
+          .then(function (auth) {
+            return load(auth.portal).catch(function () {
+              return authenticatePortal(auth.portal).then(function (r) { return load(r.portal); });
+            });
+          })
+          .then(function (out) {
+            const list = Array.isArray(out.json.js) ? out.json.js : [];
             const cats = [{ id: '*', title: mediaType === 'itv' ? 'All Channels' : mediaType === 'vod' ? 'All Movies' : 'All Shows', mediaType: mediaType, isAllCategory: true }];
             list.forEach(function (row) {
               if (row && row.id && row.title && row.id !== '*') {
                 cats.push({ id: String(row.id), title: String(row.title), mediaType: mediaType });
               }
             });
-            sendJson(res, 200, { categories: cats, portal: auth.portal });
+            sendJson(res, 200, { categories: cats, portal: out.portal });
           });
-        });
       }).catch(function (e) { sendJson(res, 400, { error: e.message }); });
     }
 
     if (pathname === '/api/stalker/list' && req.method === 'POST') {
       return readJsonBody(req).then(function (b) {
+        if (!b || !b.portal) throw new Error('Missing portal configuration');
         const portal = b.portal;
         const mediaType = b.mediaType || 'itv';
-        const ready = portal.lastToken && portal.endpointUrl ? Promise.resolve({ portal: portal }) : authenticatePortal(portal);
-        return ready.then(function (auth) {
-          const p = auth.portal;
-          const page = Math.max(1, Number(b.page || 1));
-          const cat = b.categoryId && b.categoryId !== '*' ? b.categoryId : '*';
-          const qp = [
-            'type=' + mediaType,
-            'action=get_ordered_list',
-            'p=' + page,
-            'sortby=' + (mediaType === 'itv' ? 'number' : 'added'),
-            'fav=0&hd=0&JsHttpRequest=1-xml',
-            (mediaType === 'itv' ? 'genre=' : 'category=') + encodeURIComponent(cat),
-          ];
-          if (b.search) qp.push('search=' + encodeURIComponent(b.search));
-          if (b.movieId) qp.push('movie_id=' + encodeURIComponent(b.movieId));
-          if (b.seasonId) qp.push('season_id=' + encodeURIComponent(b.seasonId));
+        const page = Math.max(1, Number(b.page || 1));
+        const cat = b.categoryId && b.categoryId !== '*' ? b.categoryId : '*';
+        const qp = [
+          'type=' + mediaType,
+          'action=get_ordered_list',
+          'p=' + page,
+          'sortby=' + (mediaType === 'itv' ? 'number' : 'added'),
+          'fav=0&hd=0&JsHttpRequest=1-xml',
+          (mediaType === 'itv' ? 'genre=' : 'category=') + encodeURIComponent(cat),
+        ];
+        if (b.search) qp.push('search=' + encodeURIComponent(b.search));
+        if (b.movieId) qp.push('movie_id=' + encodeURIComponent(b.movieId));
+        if (b.seasonId) qp.push('season_id=' + encodeURIComponent(b.seasonId));
 
-          return fetchJson(p.endpointUrl + '?' + qp.join('&'), buildPortalHeaders(p, p.lastToken)).then(function (json) {
-            const js = (json && json.js) || {};
+        function load(p) {
+          return fetchJson(p.endpointUrl + '?' + qp.join('&'), buildPortalHeaders(p, p.lastToken))
+            .then(function (json) { return { json: json, portal: p }; });
+        }
+        const ready = portal.lastToken && portal.endpointUrl ? Promise.resolve({ portal: portal }) : authenticatePortal(portal);
+        return ready
+          .then(function (auth) {
+            return load(auth.portal).catch(function () {
+              return authenticatePortal(auth.portal).then(function (r) { return load(r.portal); });
+            });
+          })
+          .then(function (out) {
+            const p = out.portal;
+            const js = (out.json && out.json.js) || {};
             const data = Array.isArray(js.data) ? js.data : [];
             const origin = extractOrigin(p.endpointUrl || p.portalUrl);
             const items = data.map(function (obj) {
@@ -604,12 +821,12 @@ function startProxyServer() {
               portal: p,
             });
           });
-        });
       }).catch(function (e) { sendJson(res, 400, { error: e.message }); });
     }
 
     if (pathname === '/api/stalker/resolve' && req.method === 'POST') {
       return readJsonBody(req).then(function (b) {
+        if (!b || !b.portal || !b.cmd) throw new Error('Missing portal or stream command');
         const mediaType = b.mediaType || 'itv';
         const hlsMode = Boolean(b.hlsMode);
         const stalkerhek = Boolean(b.stalkerhekEnabled);
@@ -639,19 +856,27 @@ function startProxyServer() {
               upstreamUrl: best.url,
               streamKind: best.streamKind,
               lastRefreshedAt: Date.now(),
-              watchdogTimer: stalkerhek
-                ? setInterval(function () {
-                    const u = linkRes.portal.endpointUrl + '?action=get_events&event_active_id=0&init=0&type=watchdog&cur_play_type=1&JsHttpRequest=1-xml';
-                    rawRequest(u, buildPortalHeaders(linkRes.portal, linkRes.portal.lastToken), 6000, 2)
-                      .then(function (o) { o.res.resume(); })
-                      .catch(function () {});
-                  }, 25000)
-                : null,
+              watchdogTimer: null,
             };
+            if (stalkerhek) {
+              session.watchdogTimer = setInterval(function () {
+                const p = session.portal;
+                if (!p || !p.endpointUrl || !p.lastToken) return;
+                const u = p.endpointUrl + '?action=get_events&event_active_id=0&init=0&type=watchdog&cur_play_type=1&JsHttpRequest=1-xml';
+                rawRequest(u, buildPortalHeaders(p, p.lastToken), 6000, 2)
+                  .then(function (o) { o.res.resume(); })
+                  .catch(function () {});
+              }, 25000);
+            }
             sessions.set(sid, session);
+            const playPath = best.streamKind === 'hls'
+              ? '/api/stalkerhek/live/' + sid + '/index.m3u8'
+              : best.streamKind === 'file'
+                ? '/api/stalkerhek/live/' + sid + '/stream.mp4'
+                : '/api/stalkerhek/live/' + sid + '/stream.ts';
             sendJson(res, 200, {
               sessionId: sid,
-              playUrl: best.streamKind === 'hls' ? '/api/stalkerhek/live/' + sid + '/index.m3u8' : '/api/stalkerhek/live/' + sid + '/stream.ts',
+              playUrl: playPath,
               streamKind: best.streamKind,
               upstreamUrl: best.url,
               usedStalkerhek: stalkerhek,
@@ -676,43 +901,81 @@ function startProxyServer() {
     if (m3uMatch) {
       const s = sessions.get(m3uMatch[1]);
       if (!s) { res.writeHead(404); return res.end('Session expired'); }
-      const target = m3uMatch[2] === 'index.m3u8' ? s.upstreamUrl : String(parsed.query.url || '');
+      const isIndex = m3uMatch[2] === 'index.m3u8';
+      const target = isIndex ? s.upstreamUrl : String(parsed.query.url || '');
       if (!target) { res.writeHead(400); return res.end('Missing url'); }
-      return fetchText(target, buildPortalHeaders(s.portal, s.portal.lastToken), 20000).then(function (out) {
-        const origin = 'http://127.0.0.1:' + PROXY_PORT;
-        const rewritten = rewriteM3u8(
-          out.text,
-          out.finalUrl,
-          origin + '/api/stalkerhek/live/' + s.id + '/sub?url=',
-          origin + '/api/stalkerhek/live/' + s.id + '/seg?url='
-        );
-        s.lastRefreshedAt = Date.now();
-        res.writeHead(200, {
-          'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
-          'Cache-Control': 'no-store',
-          'Access-Control-Allow-Origin': '*',
-        });
-        res.end(rewritten);
-      }).catch(function (e) { res.writeHead(502); res.end(e.message); });
+      return fetchText(target, buildPortalHeaders(s.portal, s.portal.lastToken), 20000)
+        .then(function (out) {
+          if ((out.status < 200 || out.status >= 300 || !isValidM3u8(out.text)) && isIndex) {
+            return refreshSessionLink(s).then(function (ok) {
+              if (!ok) return out;
+              return fetchText(s.upstreamUrl, buildPortalHeaders(s.portal, s.portal.lastToken), 20000);
+            });
+          }
+          return out;
+        })
+        .then(function (out) {
+          if (out.status < 200 || out.status >= 300 || !isValidM3u8(out.text)) {
+            res.writeHead(out.status >= 400 ? out.status : 502);
+            return res.end('Invalid playlist');
+          }
+          const origin = 'http://127.0.0.1:' + PROXY_PORT;
+          const rewritten = rewriteM3u8(
+            out.text,
+            out.finalUrl,
+            origin + '/api/stalkerhek/live/' + s.id + '/sub?url=',
+            origin + '/api/stalkerhek/live/' + s.id + '/seg?url='
+          );
+          s.lastRefreshedAt = Date.now();
+          res.writeHead(200, {
+            'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'Access-Control-Allow-Origin': '*',
+          });
+          res.end(rewritten);
+        })
+        .catch(function (e) { if (!res.headersSent) { res.writeHead(502); res.end(e.message); } });
     }
 
-    const segMatch = pathname.match(/^\/api\/stalkerhek\/live\/([^/]+)\/(seg|stream\.ts)$/);
+    const segMatch = pathname.match(/^\/api\/stalkerhek\/live\/([^/]+)\/(seg|stream\.ts|stream\.mp4)$/);
     if (segMatch) {
       const s = sessions.get(segMatch[1]);
       if (!s) { res.writeHead(404); return res.end('Session expired'); }
-      const target = segMatch[2] === 'stream.ts' ? s.upstreamUrl : String(parsed.query.url || '');
+      const forceSession = segMatch[2] !== 'seg';
+      const target = forceSession ? s.upstreamUrl : String(parsed.query.url || '');
       if (!target) { res.writeHead(400); return res.end('Missing url'); }
-      const h = buildPortalHeaders(s.portal, s.portal.lastToken);
-      if (req.headers.range) h.Range = req.headers.range;
-      return rawRequest(target, h, 30000, 5).then(function (out) {
-        const respHeaders = { 'Access-Control-Allow-Origin': '*' };
-        ['content-type', 'content-length', 'content-range', 'accept-ranges'].forEach(function (k) {
-          if (out.res.headers[k]) respHeaders[k] = out.res.headers[k];
-        });
-        res.writeHead(out.res.statusCode || 200, respHeaders);
-        req.on('close', function () { out.res.destroy(); });
-        out.res.pipe(res);
-      }).catch(function (e) { if (!res.headersSent) { res.writeHead(502); res.end(e.message); } });
+      function openMedia(u) {
+        const h = buildPortalHeaders(s.portal, s.portal.lastToken);
+        if (req.headers.range) h.Range = req.headers.range;
+        return rawRequest(u, h, 30000, 5);
+      }
+      return openMedia(target)
+        .then(function (out) {
+          if (forceSession && (out.res.statusCode === 401 || out.res.statusCode === 403 || out.res.statusCode === 404 || out.res.statusCode === 410)) {
+            out.res.resume();
+            return refreshSessionLink(s).then(function (ok) {
+              return ok ? openMedia(s.upstreamUrl) : out;
+            });
+          }
+          return out;
+        })
+        .then(function (out) {
+          s.lastRefreshedAt = Date.now();
+          const respHeaders = { 'Access-Control-Allow-Origin': '*' };
+          ['content-type', 'content-length', 'content-range', 'accept-ranges'].forEach(function (k) {
+            if (out.res.headers[k]) respHeaders[k] = out.res.headers[k];
+          });
+          res.writeHead(out.res.statusCode || 200, respHeaders);
+          out.res.on('error', function () {
+            if (!res.headersSent) { res.writeHead(502); res.end(); }
+            else { res.destroy(); }
+          });
+          res.on('close', function () {
+            if (!res.writableEnded) out.res.destroy();
+          });
+          out.res.pipe(res);
+        })
+        .catch(function (e) { if (!res.headersSent) { res.writeHead(502); res.end(e.message); } });
     }
 
     if (pathname === '/api/stalker/image') {
@@ -725,13 +988,18 @@ function startProxyServer() {
             'Access-Control-Allow-Origin': '*',
             'Cache-Control': 'public, max-age=86400',
           });
+          out.res.on('error', function () { res.destroy(); });
           out.res.pipe(res);
         })
-        .catch(function () { res.writeHead(404); res.end(); });
+        .catch(function () { if (!res.headersSent) { res.writeHead(404); res.end(); } });
     }
 
     res.writeHead(404);
     res.end('Not found');
+  });
+
+  httpServer.on('error', function () {
+    // Port already bound by existing service instance — ignore
   });
 
   httpServer.listen(PROXY_PORT, '127.0.0.1', function () {

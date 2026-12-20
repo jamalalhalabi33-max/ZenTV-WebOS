@@ -11,9 +11,7 @@ import { isWebOsRuntime } from './storage';
 const WEBOS_SERVICE_URI = 'luna://com.zentv.webos.service';
 let webOsServiceStarted = false;
 
-export function getApiBase(settings?: Pick<AppSettings, 'proxyBaseUrl'>): string {
-  const custom = settings?.proxyBaseUrl?.trim().replace(/\/+$/, '');
-  if (custom) return custom;
+export function getApiBase(): string {
   if (isWebOsRuntime()) return 'http://127.0.0.1:17788';
   return '';
 }
@@ -56,15 +54,11 @@ export function ensureWebOsProxyService(): Promise<boolean> {
   });
 }
 
-async function apiPost<T>(
-  path: string,
-  body: Record<string, unknown>,
-  settings: Pick<AppSettings, 'proxyBaseUrl'>
-): Promise<T> {
+async function apiPost<T>(path: string, body: Record<string, unknown>): Promise<T> {
   if (isWebOsRuntime()) {
     await ensureWebOsProxyService();
   }
-  const base = getApiBase(settings);
+  const base = getApiBase();
   const res = await fetch(`${base}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -78,33 +72,28 @@ async function apiPost<T>(
 }
 
 export async function connectPortal(
-  portal: StalkerPortal,
-  settings: AppSettings
+  portal: StalkerPortal
 ): Promise<{ portal: StalkerPortal; endpointUrl: string; token: string; watchdogTimeoutSec: number }> {
-  return apiPost('/api/stalker/connect', { portal }, settings);
+  return apiPost('/api/stalker/connect', { portal });
 }
 
 export async function fetchCategories(
   portal: StalkerPortal,
-  mediaType: StalkerMediaType,
-  settings: AppSettings
+  mediaType: StalkerMediaType
 ): Promise<{ categories: StalkerCategory[]; portal: StalkerPortal }> {
-  return apiPost('/api/stalker/categories', { portal, mediaType }, settings);
+  return apiPost('/api/stalker/categories', { portal, mediaType });
 }
 
-export async function fetchOrderedList(
-  params: {
-    portal: StalkerPortal;
-    mediaType: StalkerMediaType;
-    categoryId?: string;
-    page?: number;
-    search?: string;
-    movieId?: string;
-    seasonId?: string;
-  },
-  settings: AppSettings
-): Promise<{ result: StalkerPageResult; portal: StalkerPortal }> {
-  return apiPost('/api/stalker/list', params, settings);
+export async function fetchOrderedList(params: {
+  portal: StalkerPortal;
+  mediaType: StalkerMediaType;
+  categoryId?: string;
+  page?: number;
+  search?: string;
+  movieId?: string;
+  seasonId?: string;
+}): Promise<{ result: StalkerPageResult; portal: StalkerPortal }> {
+  return apiPost('/api/stalker/list', params);
 }
 
 export async function resolveStream(
@@ -115,20 +104,15 @@ export async function resolveStream(
     seriesNumber?: number;
     streamId?: string;
   },
-  settings: AppSettings
+  settings: Pick<AppSettings, 'hlsModeEnabled' | 'stalkerhekEnabled'>
 ): Promise<ResolvedStreamInfo> {
-  const info = await apiPost<ResolvedStreamInfo>(
-    '/api/stalker/resolve',
-    {
-      ...params,
-      hlsMode: settings.hlsModeEnabled,
-      stalkerhekEnabled: settings.stalkerhekEnabled,
-    },
-    settings
-  );
+  const info = await apiPost<ResolvedStreamInfo>('/api/stalker/resolve', {
+    ...params,
+    hlsMode: settings.hlsModeEnabled,
+    stalkerhekEnabled: settings.stalkerhekEnabled,
+  });
 
-  // Prefix relative proxy paths when talking to a dedicated webOS or custom proxy URL
-  const base = getApiBase(settings);
+  const base = getApiBase();
   if (info.playUrl.startsWith('/') && base) {
     return {
       ...info,
@@ -138,13 +122,10 @@ export async function resolveStream(
   return info;
 }
 
-export async function destroyProxySession(
-  sessionId: string | undefined,
-  settings: Pick<AppSettings, 'proxyBaseUrl'>
-): Promise<void> {
+export async function destroyProxySession(sessionId: string | undefined): Promise<void> {
   if (!sessionId) return;
   try {
-    const base = getApiBase(settings);
+    const base = getApiBase();
     await fetch(`${base}/api/stalkerhek/session/${encodeURIComponent(sessionId)}`, {
       method: 'DELETE',
     });
@@ -155,28 +136,13 @@ export async function destroyProxySession(
 
 export function getProxiedImageUrl(
   rawUrl: string | null | undefined,
-  portal: StalkerPortal | undefined,
-  settings: Pick<AppSettings, 'proxyBaseUrl'>
+  portal?: StalkerPortal
 ): string | null {
   if (!rawUrl) return null;
   if (rawUrl.startsWith('data:') || rawUrl.startsWith('./') || rawUrl.startsWith('/brand/')) {
     return rawUrl;
   }
-  const base = getApiBase(settings);
+  const base = getApiBase();
   const mac = encodeURIComponent(portal?.macAddress || '00:1A:79:00:00:00');
   return `${base}/api/stalker/image?url=${encodeURIComponent(rawUrl)}&mac=${mac}`;
-}
-
-export async function checkProxyHealth(
-  settings: Pick<AppSettings, 'proxyBaseUrl'>
-): Promise<{ ok: boolean; activeSessions?: number }> {
-  try {
-    const base = getApiBase(settings);
-    const res = await fetch(`${base}/api/health`);
-    if (!res.ok) return { ok: false };
-    const json = (await res.json()) as { ok?: boolean; activeSessions?: number };
-    return { ok: Boolean(json.ok), activeSessions: json.activeSessions };
-  } catch {
-    return { ok: false };
-  }
 }

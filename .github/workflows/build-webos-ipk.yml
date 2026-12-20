@@ -76,13 +76,22 @@ jobs:
           splash_bg.convert("RGB").save(app_dir / "splashBackground.png", "PNG")
           PY
 
+      - name: Validate appinfo.json and service manifests
+        run: |
+          node -e "JSON.parse(require('fs').readFileSync('webos/appinfo.json','utf8')); console.log('appinfo.json valid')"
+          node -e "JSON.parse(require('fs').readFileSync('webos/services/com.zentv.webos.service/services.json','utf8')); console.log('services.json valid')"
+          node -e "JSON.parse(require('fs').readFileSync('webos/services/com.zentv.webos.service/package.json','utf8')); console.log('service package.json valid')"
+          node --check webos/services/com.zentv.webos.service/service.js
+
       - name: Package .ipk with ares-package
         run: |
           ares-package \
+            --no-minify \
             webos-build/app \
             webos-build/services/com.zentv.webos.service \
             --outdir webos-build/out
           ls -lh webos-build/out/*.ipk
+          test -s webos-build/out/com.zentv.webos_1.0.0_all.ipk
 
       - name: Upload .ipk artifact
         uses: actions/upload-artifact@v4

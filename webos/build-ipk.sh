@@ -44,7 +44,8 @@ PY
 cp -r "$ROOT_DIR/webos/services/com.zentv.webos.service" "$SERVICES_DIR/"
 
 echo "Packaging LG webOS .ipk..."
-npx --yes @webos-tools/cli ares-package \
+npx --yes -p @webos-tools/cli ares-package \
+  --no-minify \
   "$APP_DIR" \
   "$SERVICES_DIR/com.zentv.webos.service" \
   --outdir "$OUT_DIR"

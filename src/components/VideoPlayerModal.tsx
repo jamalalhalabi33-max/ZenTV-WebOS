@@ -7,6 +7,7 @@ import {
   Cpu,
   Globe,
   Loader2,
+  Maximize2,
   Pause,
   Play,
   RefreshCw,
@@ -21,6 +22,7 @@ import type {
   ResolvedStreamInfo,
   StalkerMediaItem,
   StalkerPortal,
+  VideoFitMode,
 } from '../types';
 import { destroyProxySession, resolveStream } from '../lib/api';
 import { focusFirstInScope, isBackEvent, WEBOS_KEYCODES } from '../lib/dpad';
@@ -33,6 +35,7 @@ interface VideoPlayerModalProps {
   onUpdatePortal: (portal: StalkerPortal) => void;
   onSwitchItem: (item: StalkerMediaItem) => void;
   onSwitchEngine: (engine: PlayerEngine) => void;
+  onSwitchFit: (fit: VideoFitMode) => void;
   onClose: () => void;
 }
 
@@ -53,6 +56,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   onUpdatePortal,
   onSwitchItem,
   onSwitchEngine,
+  onSwitchFit,
   onClose,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -61,6 +65,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const activeSessionRef = useRef<string | undefined>(undefined);
 
   const [activeEngine, setActiveEngine] = useState<PlayerEngine>(settings.playerEngine);
+  const [videoFit, setVideoFit] = useState<VideoFitMode>(settings.videoFit || 'contain');
   const [streamInfo, setStreamInfo] = useState<ResolvedStreamInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [buffering, setBuffering] = useState(false);
@@ -83,7 +88,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     setControlsVisible(true);
     hideTimerRef.current = window.setTimeout(() => {
       setControlsVisible(false);
-    }, 4500);
+    }, 2000);
   }, []);
 
   const cleanupPlayback = useCallback(async () => {
@@ -101,14 +106,18 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     if (activeSessionRef.current) {
       const sid = activeSessionRef.current;
       activeSessionRef.current = undefined;
-      await destroyProxySession(sid, settings);
+      await destroyProxySession(sid);
     }
-  }, [settings]);
+  }, []);
 
-  // Sync engine toggle from Settings if updated
+  // Sync engine & scaling toggles from Settings if updated
   useEffect(() => {
     setActiveEngine(settings.playerEngine);
   }, [settings.playerEngine]);
+
+  useEffect(() => {
+    setVideoFit(settings.videoFit || 'contain');
+  }, [settings.videoFit]);
 
   // Resolve stream link through StalkerHek / HLS Mode backend
   useEffect(() => {
@@ -131,7 +140,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           settings
         );
         if (cancelled) {
-          await destroyProxySession(resolved.sessionId, settings);
+          await destroyProxySession(resolved.sessionId);
           return;
         }
         activeSessionRef.current = resolved.sessionId;
@@ -372,23 +381,42 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     scheduleHideControls();
   };
 
+  const handleFitCycle = () => {
+    const order: VideoFitMode[] = ['contain', 'fill', 'cover'];
+    const next = order[(order.indexOf(videoFit) + 1) % order.length];
+    setVideoFit(next);
+    onSwitchFit(next);
+    scheduleHideControls();
+  };
+
+  const fitClass =
+    videoFit === 'fill'
+      ? 'object-fill'
+      : videoFit === 'cover'
+        ? 'object-cover'
+        : 'object-contain';
+
+  const fitLabel =
+    videoFit === 'fill' ? 'Fill' : videoFit === 'cover' ? 'Zoom' : 'Fit';
+
   const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
 
   return (
     <div
       data-focus-scope="modal"
-      className="fixed inset-0 z-50 flex flex-col bg-black text-[#F4F1EA]"
+      className="fixed inset-0 z-50 h-screen w-screen overflow-hidden bg-black text-[#F4F1EA]"
       onMouseMove={scheduleHideControls}
     >
       <video
         ref={videoRef}
         playsInline
         autoPlay
-        className="h-full w-full bg-black object-contain"
+        className={`fixed inset-0 h-screen w-screen bg-black ${fitClass}`}
         onPlay={() => {
           setIsPlaying(true);
           setBuffering(false);
           setLoading(false);
+          scheduleHideControls();
         }}
         onPause={() => setIsPlaying(false)}
         onWaiting={() => setBuffering(true)}
@@ -412,18 +440,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           <div className="flex h-16 w-16 items-center justify-center rounded-2xl border border-[#D4AF37]/30 bg-[#181612]/90">
             <Loader2 className="h-8 w-8 animate-spin text-[#D4AF37]" />
           </div>
-          <div className="text-center">
-            <p className="text-base font-semibold text-[#F4F1EA]">
-              {loading ? 'Resolving stream…' : 'Buffering…'}
-            </p>
-            <p className="mt-1 text-xs text-[#9E9B93]">
-              {activeEngine === 'lg-hardware' ? 'LG Hardware Player' : 'Web Player'}
-              {' · '}
-              {settings.stalkerhekEnabled ? 'Stalkerhek On' : 'Direct'}
-              {' · '}
-              {settings.hlsModeEnabled ? 'HLS Mode On' : 'Native Format'}
-            </p>
-          </div>
+          <p className="text-sm font-semibold text-[#F4F1EA]">
+            {loading ? 'Loading…' : 'Buffering…'}
+          </p>
         </div>
       )}
 
@@ -470,7 +489,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
       {/* Top Scrim & Bar */}
       <div
-        className={`fixed inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/90 via-black/55 to-transparent px-10 pb-12 pt-8 transition-opacity duration-200 ${
+        className={`fixed inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/90 via-black/55 to-transparent px-10 pb-12 pt-8 transition-opacity duration-150 ${
           controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
       >
@@ -491,21 +510,21 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               <span>{portal.name}</span>
               <span aria-hidden="true">·</span>
               <span>{isLive ? 'Live TV' : item.mediaType === 'vod' ? 'Movie' : 'Show'}</span>
-              <span aria-hidden="true">·</span>
-              <span>{activeEngine === 'lg-hardware' ? 'LG Hardware Player' : 'Web Player'}</span>
-              {streamInfo?.hlsStrategy && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="text-[#D4AF37]">
-                    {streamInfo.streamKind.toUpperCase()} ({streamInfo.hlsStrategy})
-                  </span>
-                </>
-              )}
             </div>
           </div>
         </div>
 
         <div className="flex items-center gap-3">
+          <button
+            type="button"
+            data-focusable="true"
+            data-focus-scale="subtle"
+            onClick={handleFitCycle}
+            className="flex items-center gap-2 rounded-xl border border-[#2C2C2C] bg-[#191714]/85 px-4 py-2.5 text-sm font-medium text-[#F4F1EA]"
+          >
+            <Maximize2 className="h-4 w-4 text-[#D4AF37]" />
+            <span>{fitLabel}</span>
+          </button>
           <button
             type="button"
             data-focusable="true"
@@ -535,7 +554,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
       {/* Bottom Scrim & Transport Controls */}
       <div
-        className={`fixed inset-x-0 bottom-0 bg-gradient-to-t from-black/92 via-black/60 to-transparent px-10 pb-8 pt-14 transition-opacity duration-200 ${
+        className={`fixed inset-x-0 bottom-0 bg-gradient-to-t from-black/92 via-black/60 to-transparent px-10 pb-8 pt-14 transition-opacity duration-150 ${
           controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
       >
@@ -626,11 +645,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           </div>
 
           <div className="flex items-center gap-3">
-            <div className="hidden items-center gap-2 text-xs text-[#9E9B93] md:flex">
-              <span>{settings.stalkerhekEnabled ? 'Stalkerhek Proxy' : 'Direct Link'}</span>
-              <span aria-hidden="true">·</span>
-              <span>{settings.hlsModeEnabled ? 'HLS Mode' : 'Standard'}</span>
-            </div>
             <button
               type="button"
               data-focusable="true"

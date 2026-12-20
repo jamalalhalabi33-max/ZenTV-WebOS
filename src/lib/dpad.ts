@@ -19,6 +19,29 @@ export const WEBOS_KEYCODES = {
 };
 
 let currentFocusedEl: HTMLElement | null = null;
+let pendingObserver: MutationObserver | null = null;
+let pendingTimer: number | null = null;
+
+// Per-scope focus key memory so returning via Back ALWAYS lands on the exact card you entered from
+const focusMemory = new Map<string, string>();
+
+export function rememberFocus(scopeKey: string, focusKey: string | null | undefined): void {
+  if (!scopeKey || !focusKey) return;
+  focusMemory.set(scopeKey, focusKey);
+}
+
+export function recallFocus(scopeKey: string): string | null {
+  return focusMemory.get(scopeKey) || null;
+}
+
+export function getCurrentFocusKey(): string | null {
+  if (!currentFocusedEl) return null;
+  return currentFocusedEl.getAttribute('data-focus-key');
+}
+
+export function getCurrentFocusedEl(): HTMLElement | null {
+  return currentFocusedEl && currentFocusedEl.isConnected ? currentFocusedEl : null;
+}
 
 function isVisible(el: HTMLElement): boolean {
   if (!el.isConnected) return false;
@@ -30,6 +53,10 @@ function isVisible(el: HTMLElement): boolean {
   }
   const rect = el.getBoundingClientRect();
   return rect.width > 0 && rect.height > 0;
+}
+
+function isSidebarInput(el: HTMLElement): boolean {
+  return el.getAttribute('data-sidebar-search') === 'true';
 }
 
 function getActiveScopeRoot(): ParentNode {
@@ -45,6 +72,17 @@ function getActiveScopeRoot(): ParentNode {
 export function getFocusableElements(scope?: ParentNode): HTMLElement[] {
   const root = scope || getActiveScopeRoot();
   return Array.from(root.querySelectorAll<HTMLElement>('[data-focusable="true"]')).filter(isVisible);
+}
+
+export function cancelPendingFocus(): void {
+  if (pendingObserver) {
+    pendingObserver.disconnect();
+    pendingObserver = null;
+  }
+  if (pendingTimer !== null) {
+    window.clearTimeout(pendingTimer);
+    pendingTimer = null;
+  }
 }
 
 export function setSpatialFocus(el: HTMLElement | null, scroll = true): void {
@@ -63,21 +101,111 @@ export function setSpatialFocus(el: HTMLElement | null, scroll = true): void {
   }
 }
 
-export function focusFirstInScope(preferredSelector?: string): boolean {
-  const scope = getActiveScopeRoot();
+function findBestDefaultTarget(scope: ParentNode, preferredSelector?: string): HTMLElement | null {
   if (preferredSelector) {
     const preferred = scope.querySelector<HTMLElement>(preferredSelector);
     if (preferred && isVisible(preferred)) {
-      setSpatialFocus(preferred);
-      return true;
+      return preferred;
     }
   }
-  const items = getFocusableElements(scope);
-  if (items.length > 0) {
-    setSpatialFocus(items[0]);
+
+  // Always check explicit default inside active scope first
+  const explicitDefault = scope.querySelector<HTMLElement>('[data-focus-default="true"]');
+  if (explicitDefault && isVisible(explicitDefault)) return explicitDefault;
+
+  const isModal = scope !== document;
+  if (isModal) {
+    const modalItems = getFocusableElements(scope);
+    return modalItems[0] || null;
+  }
+
+  // NEVER auto-focus the sidebar Search input! Always prefer main content area first.
+  const main = document.querySelector('main');
+  if (main) {
+    const mainDefault = main.querySelector<HTMLElement>('[data-focus-default="true"]');
+    if (mainDefault && isVisible(mainDefault)) return mainDefault;
+    const mainItems = getFocusableElements(main).filter((el) => !isSidebarInput(el));
+    if (mainItems.length > 0) return mainItems[0];
+  }
+
+  // Only fall back to non-input sidebar navigation buttons
+  const navItems = getFocusableElements(document).filter(
+    (el) => !isSidebarInput(el) && el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA'
+  );
+  return navItems[0] || null;
+}
+
+export function focusFirstInScope(preferredSelector?: string): boolean {
+  const scope = getActiveScopeRoot();
+  const target = findBestDefaultTarget(scope, preferredSelector);
+  if (target) {
+    cancelPendingFocus();
+    setSpatialFocus(target);
     return true;
   }
   return false;
+}
+
+/**
+ * Waits patiently for an async view/list to render the target element (e.g., after entering
+ * a portal, category, or pressing Back), preventing focus from EVER jumping to the sidebar
+ * Search bar while data is loading!
+ */
+export function waitAndFocus(options: {
+  focusKey?: string | null;
+  selector?: string;
+  timeoutMs?: number;
+  allowFallback?: boolean;
+}): void {
+  cancelPendingFocus();
+  const timeoutMs = options.timeoutMs ?? 2400;
+  const allowFallback = options.allowFallback ?? true;
+
+  const tryResolve = (): boolean => {
+    const scope = getActiveScopeRoot();
+    if (options.focusKey) {
+      const safeKey = options.focusKey.replace(/"/g, '\\"');
+      const exact = scope.querySelector<HTMLElement>(`[data-focus-key="${safeKey}"]`);
+      if (exact && isVisible(exact)) {
+        setSpatialFocus(exact);
+        return true;
+      }
+    }
+    if (options.selector) {
+      const sel = scope.querySelector<HTMLElement>(options.selector);
+      if (sel && isVisible(sel)) {
+        setSpatialFocus(sel);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (tryResolve()) return;
+
+  pendingObserver = new MutationObserver(() => {
+    if (tryResolve()) {
+      cancelPendingFocus();
+    }
+  });
+
+  pendingObserver.observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['data-focus-key', 'data-focus-default', 'disabled'],
+  });
+
+  pendingTimer = window.setTimeout(() => {
+    const resolved = tryResolve();
+    cancelPendingFocus();
+    if (!resolved && allowFallback) {
+      // Fall back cleanly inside main — NEVER jump to the sidebar search input!
+      const scope = getActiveScopeRoot();
+      const target = findBestDefaultTarget(scope);
+      if (target) setSpatialFocus(target);
+    }
+  }, timeoutMs);
 }
 
 function centerOf(rect: DOMRect) {
@@ -88,6 +216,7 @@ function centerOf(rect: DOMRect) {
 }
 
 export function moveSpatialFocus(direction: DpadDirection): boolean {
+  cancelPendingFocus();
   const scope = getActiveScopeRoot();
   const candidates = getFocusableElements(scope);
   if (candidates.length === 0) return false;
@@ -102,7 +231,8 @@ export function moveSpatialFocus(direction: DpadDirection): boolean {
       : null);
 
   if (!active) {
-    setSpatialFocus(candidates[0]);
+    const fallback = findBestDefaultTarget(scope) || candidates[0];
+    setSpatialFocus(fallback);
     return true;
   }
 
@@ -154,7 +284,6 @@ export function moveSpatialFocus(direction: DpadDirection): boolean {
 
     if (!isValid) continue;
 
-    // Heavily favor elements aligned in the same row/column for crisp TV D-pad feel
     const distance =
       direction === 'left' || direction === 'right'
         ? primary * 1.1 + secondary * (hasOverlap ? 0.35 : 2.6) + Math.abs(dx) * 0.12

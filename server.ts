@@ -50,7 +50,7 @@ function validatePortalBody(raw: unknown): StalkerPortal {
     serialNumber: p.serialNumber ? String(p.serialNumber).trim() : '',
     deviceId: p.deviceId ? String(p.deviceId).trim() : '',
     lastToken: p.lastToken ? String(p.lastToken).trim() : null,
-    stbModel: (p.stbModel || 'MAG420') as StalkerPortal['stbModel'],
+    stbModel: p.stbModel ? (String(p.stbModel) as StalkerPortal['stbModel']) : undefined,
     createdAt: Number(p.createdAt || Date.now()),
   };
 }
@@ -137,7 +137,9 @@ app.post('/api/stalker/resolve', async (req, res) => {
       const playPath =
         session.streamKind === 'hls'
           ? `/api/stalkerhek/live/${session.id}/index.m3u8`
-          : `/api/stalkerhek/live/${session.id}/stream.ts`;
+          : session.streamKind === 'file'
+            ? `/api/stalkerhek/live/${session.id}/stream.mp4`
+            : `/api/stalkerhek/live/${session.id}/stream.ts`;
 
       res.json({
         sessionId: session.id,
@@ -181,6 +183,7 @@ app.get('/api/stalkerhek/live/:sessionId/index.m3u8', handleIndexPlaylist);
 app.get('/api/stalkerhek/live/:sessionId/sub', handleSubPlaylist);
 app.get('/api/stalkerhek/live/:sessionId/seg', (req, res) => handleMediaProxy(req, res, false));
 app.get('/api/stalkerhek/live/:sessionId/stream.ts', (req, res) => handleMediaProxy(req, res, true));
+app.get('/api/stalkerhek/live/:sessionId/stream.mp4', (req, res) => handleMediaProxy(req, res, true));
 app.delete('/api/stalkerhek/session/:sessionId', (req, res) => {
   const removed = destroyStalkerHekSession(String(req.params.sessionId || ''));
   res.json({ ok: removed });

@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Folder,
   Heart,
   Home,
   Pencil,
@@ -7,32 +8,42 @@ import {
   Search,
   Server,
   Settings,
+  Star,
   Trash2,
 } from 'lucide-react';
 import type {
   AppSettings,
+  FavoriteCategory,
   PlayerEngine,
+  StalkerCategory,
   StalkerFavorite,
   StalkerMediaItem,
   StalkerMediaType,
   StalkerPortal,
+  VideoFitMode,
 } from './types';
 import { ensureWebOsProxyService, getProxiedImageUrl } from './lib/api';
 import {
-  focusFirstInScope,
   getDirectionFromEvent,
   isBackEvent,
   moveSpatialFocus,
+  recallFocus,
+  rememberFocus,
   setSpatialFocus,
+  waitAndFocus,
 } from './lib/dpad';
+import { filterAndRank } from './lib/searchMatcher';
 import {
+  loadFavoriteCategories,
   loadFavorites,
   loadPortals,
   loadSettings,
+  saveFavoriteCategories,
   saveFavorites,
   savePortals,
   saveSettings,
 } from './lib/storage';
+import { useLongPress } from './hooks/useLongPress';
 import { AddPortalModal } from './components/AddPortalModal';
 import { MediaImage } from './components/MediaImage';
 import { PortalBrowserView } from './components/PortalBrowserView';
@@ -41,17 +52,99 @@ import { VideoPlayerModal } from './components/VideoPlayerModal';
 
 type NavTab = 'home' | 'favorites' | 'settings';
 
+interface FavItemCardProps {
+  fav: StalkerFavorite;
+  imgUrl: string | null;
+  isDefault: boolean;
+  onOpen: () => void;
+  onRemove: () => void;
+}
+
+const FavItemCard: React.FC<FavItemCardProps> = ({ fav, imgUrl, isDefault, onOpen, onRemove }) => {
+  const handlers = useLongPress(onOpen, onRemove);
+  return (
+    <button
+      type="button"
+      data-focusable="true"
+      data-focus-key={`favitem:${fav.id}`}
+      data-focus-default={isDefault ? 'true' : undefined}
+      data-card-variant="gold"
+      {...handlers}
+      className="relative flex flex-col overflow-hidden rounded-[20px] border border-[#5C4A21] bg-[#1E1E1E] p-3.5 text-left"
+    >
+      <div className="mb-3 flex h-28 w-full items-center justify-center overflow-hidden rounded-2xl bg-[#141311] p-2">
+        <MediaImage src={imgUrl} alt={fav.item.name} mediaType={fav.mediaType} fit="contain" />
+      </div>
+      <div className="font-arabic line-clamp-2 text-center text-sm font-bold text-[#F4F1EA]">
+        {fav.item.name}
+      </div>
+      <div className="mt-1 flex items-center justify-center gap-1.5 text-[11px] text-[#9E9B93]">
+        <span className="truncate">{fav.portalName}</span>
+        <span aria-hidden="true">·</span>
+        <span>{fav.mediaType === 'itv' ? 'Live' : fav.mediaType === 'vod' ? 'Movie' : 'Show'}</span>
+      </div>
+      <span
+        aria-hidden="true"
+        className="absolute right-3 top-3 flex h-6 w-6 items-center justify-center rounded-full bg-[#121212]/85"
+      >
+        <Star className="h-3.5 w-3.5 fill-[#D4AF37] text-[#D4AF37]" />
+      </span>
+    </button>
+  );
+};
+
+interface FavCatCardProps {
+  favCat: FavoriteCategory;
+  isDefault: boolean;
+  onOpen: () => void;
+  onRemove: () => void;
+}
+
+const FavCatCard: React.FC<FavCatCardProps> = ({ favCat, isDefault, onOpen, onRemove }) => {
+  const handlers = useLongPress(onOpen, onRemove);
+  return (
+    <button
+      type="button"
+      data-focusable="true"
+      data-focus-key={`favcat:${favCat.id}`}
+      data-focus-default={isDefault ? 'true' : undefined}
+      data-card-variant="gold"
+      {...handlers}
+      className="flex min-h-[72px] w-full items-center gap-3.5 rounded-xl border border-[#5C4A21] bg-gradient-to-br from-[#241F14] to-[#1B1915] px-4 py-3.5 text-left"
+    >
+      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#141311]">
+        <Folder className="h-4 w-4 text-[#D4AF37]" strokeWidth={2} />
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="font-arabic truncate text-sm font-bold text-[#F4F1EA]">{favCat.title}</div>
+        <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[#9E9B93]">
+          <span className="truncate">{favCat.portalName}</span>
+          <span aria-hidden="true">·</span>
+          <span>
+            {favCat.mediaType === 'itv' ? 'Live TV' : favCat.mediaType === 'vod' ? 'Movies' : 'Shows'}
+          </span>
+        </div>
+      </div>
+      <Star aria-hidden="true" className="h-4 w-4 shrink-0 fill-[#D4AF37] text-[#D4AF37]" />
+    </button>
+  );
+};
+
 export default function App() {
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [portals, setPortals] = useState<StalkerPortal[]>(() => loadPortals());
   const [favorites, setFavorites] = useState<StalkerFavorite[]>(() => loadFavorites());
+  const [favoriteCategories, setFavoriteCategories] = useState<FavoriteCategory[]>(() =>
+    loadFavoriteCategories()
+  );
 
-  const [activeTab, setActiveTab] = useState<NavTab>(() => loadSettings().startScreen);
+  const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [searchQuery, setSearchQuery] = useState('');
 
   // Portal browsing state
   const [activePortalId, setActivePortalId] = useState<string | null>(null);
   const [activeSection, setActiveSection] = useState<StalkerMediaType | null>(null);
+  const [pendingCat, setPendingCat] = useState<{ id: string; title: string } | null>(null);
 
   // Add/Edit modal state
   const [portalModalOpen, setPortalModalOpen] = useState(false);
@@ -64,15 +157,24 @@ export default function App() {
     playlist: StalkerMediaItem[];
   } | null>(null);
 
-  const activePortal = portals.find((p) => p.id === activePortalId) || null;
+  // Toast notification for long-press favorites
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
-  // Boot webOS bundled StalkerHek proxy service if running on LG TV
-  useEffect(() => {
-    void ensureWebOsProxyService();
-    window.setTimeout(() => focusFirstInScope(), 80);
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2000);
   }, []);
 
-  // Persist changes
+  const activePortal = portals.find((p) => p.id === activePortalId) || null;
+
+  // Boot webOS bundled StalkerHek proxy service & set safe initial focus (NEVER search input!)
+  useEffect(() => {
+    void ensureWebOsProxyService();
+    waitAndFocus({ selector: 'main [data-focus-default="true"]', timeoutMs: 800 });
+  }, []);
+
   const handleSettingsChange = useCallback((next: AppSettings) => {
     setSettings(next);
     saveSettings(next);
@@ -99,43 +201,95 @@ export default function App() {
         saveFavorites(next);
         return next;
       });
+      setFavoriteCategories((prev) => {
+        const next = prev.filter((c) => c.portalId !== portalId);
+        saveFavoriteCategories(next);
+        return next;
+      });
       if (activePortalId === portalId) {
         setActivePortalId(null);
         setActiveSection(null);
       }
+      showToast('Portal removed');
     },
-    [activePortalId]
+    [activePortalId, showToast]
   );
 
-  const handleToggleFavorite = useCallback((portal: StalkerPortal, item: StalkerMediaItem) => {
-    setFavorites((prev) => {
-      const exists = prev.some(
-        (f) => f.portalId === portal.id && f.item.id === item.id && f.item.mediaType === item.mediaType
-      );
-      const next = exists
-        ? prev.filter(
-            (f) =>
-              !(
-                f.portalId === portal.id &&
-                f.item.id === item.id &&
-                f.item.mediaType === item.mediaType
-              )
-          )
-        : [
-            {
-              id: `${portal.id}_${item.mediaType}_${item.id}`,
-              portalId: portal.id,
-              portalName: portal.name,
-              mediaType: item.mediaType,
-              item,
-              createdAt: Date.now(),
-            },
-            ...prev,
-          ];
-      saveFavorites(next);
-      return next;
-    });
-  }, []);
+  const handleToggleFavorite = useCallback(
+    (portal: StalkerPortal, item: StalkerMediaItem) => {
+      setFavorites((prev) => {
+        const exists = prev.some(
+          (f) =>
+            f.portalId === portal.id && f.item.id === item.id && f.item.mediaType === item.mediaType
+        );
+        const next = exists
+          ? prev.filter(
+              (f) =>
+                !(
+                  f.portalId === portal.id &&
+                  f.item.id === item.id &&
+                  f.item.mediaType === item.mediaType
+                )
+            )
+          : [
+              {
+                id: `${portal.id}_${item.mediaType}_${item.id}`,
+                portalId: portal.id,
+                portalName: portal.name,
+                mediaType: item.mediaType,
+                item,
+                createdAt: Date.now(),
+              },
+              ...prev,
+            ];
+        saveFavorites(next);
+        showToast(exists ? `Removed ${item.name}` : `Added ${item.name} to Favorites`);
+        return next;
+      });
+    },
+    [showToast]
+  );
+
+  const handleToggleFavoriteCategory = useCallback(
+    (portal: StalkerPortal, category: StalkerCategory) => {
+      if (category.isAllCategory) return;
+      setFavoriteCategories((prev) => {
+        const exists = prev.some(
+          (c) =>
+            c.portalId === portal.id &&
+            c.mediaType === category.mediaType &&
+            c.categoryId === category.id
+        );
+        const next = exists
+          ? prev.filter(
+              (c) =>
+                !(
+                  c.portalId === portal.id &&
+                  c.mediaType === category.mediaType &&
+                  c.categoryId === category.id
+                )
+            )
+          : [
+              {
+                id: `${portal.id}_${category.mediaType}_${category.id}`,
+                portalId: portal.id,
+                portalName: portal.name,
+                mediaType: category.mediaType,
+                categoryId: category.id,
+                title: category.title,
+                createdAt: Date.now(),
+              },
+              ...prev,
+            ];
+        saveFavoriteCategories(next);
+        showToast(
+          exists ? `Removed ${category.title}` : `Saved ${category.title} to Favorites`
+        );
+        return next;
+      });
+    },
+    [showToast]
+  );
 
   const handleSwitchEngine = useCallback(
     (engine: PlayerEngine) => {
@@ -144,10 +298,29 @@ export default function App() {
     [settings, handleSettingsChange]
   );
 
+  const handleSwitchFit = useCallback(
+    (videoFit: VideoFitMode) => {
+      handleSettingsChange({ ...settings, videoFit });
+    },
+    [settings, handleSettingsChange]
+  );
+
+  const handleClosePlayer = useCallback(() => {
+    const returnItem = playback?.item;
+    setPlayback(null);
+    if (returnItem) {
+      const exactKey = `item:${returnItem.id}:${returnItem.seriesNumber || 0}`;
+      waitAndFocus({
+        focusKey: exactKey,
+        selector: `[data-focus-key="favitem:${playback?.portal.id}_${returnItem.mediaType}_${returnItem.id}"], main [data-focus-default="true"]`,
+      });
+    }
+  }, [playback]);
+
   // Global LG webOS TV D-pad & Back button controller
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (playback) return; // Player modal manages its own remote keys
+      if (playback) return;
 
       const target = e.target as HTMLElement | null;
       const isTextInput =
@@ -158,25 +331,29 @@ export default function App() {
         if (portalModalOpen) {
           setPortalModalOpen(false);
           setEditingPortal(null);
+          waitAndFocus({ focusKey: recallFocus('home'), selector: 'main [data-focus-default="true"]' });
           return;
         }
-        if (activeSection) {
-          setActiveSection(null);
-          return;
-        }
-        if (activePortalId) {
+        if (activePortal) {
+          // Let PortalBrowserView step back through Season -> Show -> Category -> Section
+          const stepEvt = new CustomEvent('zentv:step-back', { cancelable: true });
+          window.dispatchEvent(stepEvt);
+          if (stepEvt.defaultPrevented) return;
+          const prevPortal = recallFocus('home') || `portal:${activePortal.id}`;
           setActivePortalId(null);
+          setActiveSection(null);
+          waitAndFocus({ focusKey: prevPortal, selector: 'main [data-focus-default="true"]' });
           return;
         }
         if (activeTab !== 'home') {
           setActiveTab('home');
+          waitAndFocus({ focusKey: recallFocus('home'), selector: 'main [data-focus-default="true"]' });
         }
         return;
       }
 
       const dir = getDirectionFromEvent(e);
       if (dir) {
-        // Allow cursor left/right inside focused text inputs
         if (isTextInput && (dir === 'left' || dir === 'right')) {
           return;
         }
@@ -198,25 +375,23 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('pointerover', onPointerOver);
     };
-  }, [playback, portalModalOpen, activeSection, activePortalId, activeTab]);
+  }, [playback, portalModalOpen, activePortal, activeTab]);
 
-  const filteredPortals = portals.filter((p) => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      p.name.toLowerCase().includes(q) ||
-      p.portalUrl.toLowerCase().includes(q) ||
-      p.macAddress.toLowerCase().includes(q)
-    );
-  });
+  // Rank portals, favorites, and favorite categories with ZenTV SearchMatcher
+  const filteredPortals = useMemo(
+    () => filterAndRank(portals, searchQuery, (p) => `${p.name} ${p.portalUrl} ${p.macAddress}`),
+    [portals, searchQuery]
+  );
 
-  const filteredFavorites = favorites.filter((f) => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      f.item.name.toLowerCase().includes(q) || f.portalName.toLowerCase().includes(q)
-    );
-  });
+  const filteredFavorites = useMemo(
+    () => filterAndRank(favorites, searchQuery, (f) => `${f.item.name} ${f.portalName}`),
+    [favorites, searchQuery]
+  );
+
+  const filteredFavCats = useMemo(
+    () => filterAndRank(favoriteCategories, searchQuery, (c) => `${c.title} ${c.portalName}`),
+    [favoriteCategories, searchQuery]
+  );
 
   const navItems: Array<{ id: NavTab; label: string; icon: typeof Home }> = [
     { id: 'home', label: 'Home', icon: Home },
@@ -228,7 +403,6 @@ export default function App() {
     <div className="flex h-full w-full overflow-hidden bg-[#121212] text-[#F4F1EA]">
       {/* Authentic ZenTV Obsidian Gold Left Navigation Rail */}
       <aside className="flex w-64 shrink-0 flex-col border-r border-[#2B2823] bg-[#1C1A17] px-5 py-7">
-        {/* ZenTV Logo */}
         <div className="mb-7 flex items-center px-2">
           <img
             src="./brand/zentv-logo.png"
@@ -238,7 +412,7 @@ export default function App() {
           />
         </div>
 
-        {/* Search Rail Input */}
+        {/* Search Rail Input (marked data-sidebar-search so auto-focus NEVER snaps here!) */}
         <div className="relative mb-6">
           <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#D4AF37]" />
           <input
@@ -247,11 +421,11 @@ export default function App() {
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search…"
             data-focusable="true"
+            data-sidebar-search="true"
             className="w-full rounded-xl border border-[#2B2823] bg-[#131210] py-2.5 pl-10 pr-3 text-sm text-[#F4F1EA] placeholder-[#7A7872]"
           />
         </div>
 
-        {/* Primary TV Nav Links */}
         <nav className="flex flex-1 flex-col gap-2">
           {navItems.map((item) => {
             const Icon = item.icon;
@@ -261,11 +435,13 @@ export default function App() {
                 key={item.id}
                 type="button"
                 data-focusable="true"
+                data-focus-key={`nav:${item.id}`}
                 data-focus-scale="subtle"
                 onClick={() => {
                   setActiveTab(item.id);
                   setActivePortalId(null);
                   setActiveSection(null);
+                  waitAndFocus({ selector: 'main [data-focus-default="true"]', timeoutMs: 800 });
                 }}
                 className={`flex items-center gap-3.5 rounded-2xl border px-4 py-3.5 text-left text-base font-medium whitespace-nowrap ${
                   active
@@ -282,18 +458,6 @@ export default function App() {
             );
           })}
         </nav>
-
-        {/* Quiet Active Engine Summary at Bottom of Rail */}
-        <div className="mt-auto border-t border-[#2B2823] pt-4 text-xs leading-relaxed text-[#7A7872]">
-          <div className="text-[#9E9B93]">
-            {settings.playerEngine === 'lg-hardware' ? 'LG Hardware Player' : 'Web Player'}
-          </div>
-          <div className="mt-0.5 flex items-center gap-1.5">
-            <span>{settings.stalkerhekEnabled ? 'Stalkerhek On' : 'Stalkerhek Off'}</span>
-            <span aria-hidden="true">·</span>
-            <span>{settings.hlsModeEnabled ? 'HLS On' : 'HLS Off'}</span>
-          </div>
-        </div>
       </aside>
 
       {/* Main Content Canvas */}
@@ -302,16 +466,22 @@ export default function App() {
           <PortalBrowserView
             portal={activePortal}
             section={activeSection}
+            initialCategoryId={pendingCat?.id}
+            initialCategoryTitle={pendingCat?.title}
             searchQuery={searchQuery}
-            settings={settings}
             favorites={favorites}
+            favoriteCategories={favoriteCategories}
             onSelectSection={setActiveSection}
+            onClearInitialCategory={() => setPendingCat(null)}
             onUpdatePortal={handleSavePortal}
             onPlayItem={(item, playlist) => setPlayback({ portal: activePortal, item, playlist })}
             onToggleFavorite={handleToggleFavorite}
+            onToggleFavoriteCategory={handleToggleFavoriteCategory}
             onBackToHome={() => {
+              const prevPortal = recallFocus('home') || `portal:${activePortal.id}`;
               setActivePortalId(null);
               setActiveSection(null);
+              waitAndFocus({ focusKey: prevPortal, selector: 'main [data-focus-default="true"]' });
             }}
           />
         ) : activeTab === 'settings' ? (
@@ -322,81 +492,87 @@ export default function App() {
               <h1 className="font-display text-3xl font-bold tracking-tight text-[#F4F1EA]">
                 Favorites
               </h1>
-              <p className="mt-1.5 text-sm text-[#9E9B93]">
-                Quick access to saved Live TV channels, movies, and shows.
-              </p>
             </div>
 
-            {filteredFavorites.length === 0 ? (
+            {filteredFavCats.length === 0 && filteredFavorites.length === 0 ? (
               <div className="flex h-64 flex-col items-center justify-center rounded-2xl border border-[#2B2823] bg-[#1C1A17] text-center">
                 <Heart className="mb-3 h-8 w-8 text-[#8C6D33]" />
-                <p className="text-base font-semibold text-[#F4F1EA]">No favorites yet</p>
-                <p className="mt-1 text-sm text-[#9E9B93]">
-                  Select the star icon on any channel, movie, or show to save it here.
-                </p>
+                <p className="text-base font-semibold text-[#F4F1EA]">No favorites</p>
               </div>
             ) : (
-              <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                {filteredFavorites.map((fav) => {
-                  const portal = portals.find((p) => p.id === fav.portalId);
-                  if (!portal) return null;
-                  const imgUrl = getProxiedImageUrl(fav.item.logoUrl, portal, settings);
-                  return (
-                    <button
-                      key={fav.id}
-                      type="button"
-                      data-focusable="true"
-                      data-focus-scale="subtle"
-                      onClick={() =>
-                        setPlayback({
-                          portal,
-                          item: fav.item,
-                          playlist: filteredFavorites
-                            .filter((x) => x.mediaType === 'itv' && x.portalId === portal.id)
-                            .map((x) => x.item),
-                        })
-                      }
-                      className="flex flex-col overflow-hidden rounded-2xl border border-[#2B2823] bg-[#1E1E1E] p-4 text-left"
-                    >
-                      <div className="mb-3 flex h-24 w-full items-center justify-center overflow-hidden rounded-xl bg-[#141311] p-2">
-                        <MediaImage
-                          src={imgUrl}
-                          alt={fav.item.name}
-                          mediaType={fav.mediaType}
-                          fit={fav.mediaType === 'itv' ? 'contain' : 'cover'}
+              <div className="space-y-9">
+                {filteredFavCats.length > 0 && (
+                  <section>
+                    <h2 className="mb-3.5 text-sm font-semibold text-[#9E9B93]">Categories</h2>
+                    <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                      {filteredFavCats.map((favCat, idx) => (
+                        <FavCatCard
+                          key={favCat.id}
+                          favCat={favCat}
+                          isDefault={idx === 0}
+                          onOpen={() => {
+                            const portal = portals.find((p) => p.id === favCat.portalId);
+                            if (!portal) return;
+                            setPendingCat({ id: favCat.categoryId, title: favCat.title });
+                            setActivePortalId(portal.id);
+                            setActiveSection(favCat.mediaType);
+                          }}
+                          onRemove={() => {
+                            const portal = portals.find((p) => p.id === favCat.portalId);
+                            if (!portal) return;
+                            handleToggleFavoriteCategory(portal, {
+                              id: favCat.categoryId,
+                              title: favCat.title,
+                              mediaType: favCat.mediaType,
+                            });
+                          }}
                         />
-                      </div>
-                      <div className="font-arabic truncate text-sm font-semibold text-[#F4F1EA]">
-                        {fav.item.name}
-                      </div>
-                      <div className="mt-1 flex items-center gap-1.5 text-xs text-[#9E9B93]">
-                        <span className="truncate">{fav.portalName}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>
-                          {fav.mediaType === 'itv'
-                            ? 'Live'
-                            : fav.mediaType === 'vod'
-                              ? 'Movie'
-                              : 'Show'}
-                        </span>
-                      </div>
-                    </button>
-                  );
-                })}
+                      ))}
+                    </div>
+                  </section>
+                )}
+
+                {filteredFavorites.length > 0 && (
+                  <section>
+                    <h2 className="mb-3.5 text-sm font-semibold text-[#9E9B93]">
+                      Channels, Movies &amp; Shows
+                    </h2>
+                    <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                      {filteredFavorites.map((fav, idx) => {
+                        const portal = portals.find((p) => p.id === fav.portalId);
+                        if (!portal) return null;
+                        return (
+                          <FavItemCard
+                            key={fav.id}
+                            fav={fav}
+                            imgUrl={getProxiedImageUrl(fav.item.logoUrl, portal)}
+                            isDefault={filteredFavCats.length === 0 && idx === 0}
+                            onOpen={() =>
+                              setPlayback({
+                                portal,
+                                item: fav.item,
+                                playlist: filteredFavorites
+                                  .filter((x) => x.mediaType === 'itv' && x.portalId === portal.id)
+                                  .map((x) => x.item),
+                              })
+                            }
+                            onRemove={() => handleToggleFavorite(portal, fav.item)}
+                          />
+                        );
+                      })}
+                    </div>
+                  </section>
+                )}
               </div>
             )}
           </div>
         ) : (
-          /* Home / Stalker Portals Screen */
           <div className="zen-fade-in px-10 py-9">
             <div className="mb-8 flex items-center justify-between gap-4">
               <div>
                 <h1 className="font-display text-3xl font-bold tracking-tight text-[#F4F1EA]">
                   Home
                 </h1>
-                <p className="mt-1.5 text-sm text-[#9E9B93]">
-                  Select a Stalker portal to browse Live TV, Movies, and Shows.
-                </p>
               </div>
               <button
                 type="button"
@@ -414,16 +590,19 @@ export default function App() {
             </div>
 
             <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-              {filteredPortals.map((portal) => (
+              {filteredPortals.map((portal, idx) => (
                 <div
                   key={portal.id}
-                  className="flex flex-col overflow-hidden rounded-2xl border border-[#2B2823] bg-[#1C1A17]"
+                  className="flex flex-col overflow-hidden rounded-[20px] border border-[#2C2C2C] bg-[#1E1E1E]"
                 >
                   <button
                     type="button"
                     data-focusable="true"
+                    data-focus-key={`portal:${portal.id}`}
+                    data-focus-default={idx === 0 ? 'true' : undefined}
                     data-focus-scale="subtle"
                     onClick={() => {
+                      rememberFocus('home', `portal:${portal.id}`);
                       setActivePortalId(portal.id);
                       setActiveSection(null);
                     }}
@@ -435,10 +614,8 @@ export default function App() {
                     <div className="w-full truncate font-display text-lg font-bold text-[#F4F1EA]">
                       {portal.name}
                     </div>
-                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-[#9E9B93]">
+                    <div className="mt-1.5 flex items-center text-xs text-[#9E9B93]">
                       <span className="font-mono">{portal.macAddress}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{portal.stbModel}</span>
                     </div>
                   </button>
                   <div className="flex items-center justify-end gap-2 border-t border-[#2B2823] bg-[#161411] px-4 py-2.5">
@@ -471,15 +648,15 @@ export default function App() {
                 </div>
               ))}
 
-              {/* ZenTV Signature Add Square Card */}
               <button
                 type="button"
                 data-focusable="true"
+                data-focus-default={filteredPortals.length === 0 ? 'true' : undefined}
                 onClick={() => {
                   setEditingPortal(null);
                   setPortalModalOpen(true);
                 }}
-                className="flex min-h-[196px] flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-[#3B362C] bg-[#171613] p-6 text-[#9E9B93] hover:border-[#D4AF37]/60 hover:text-[#F4F1EA]"
+                className="flex min-h-[196px] flex-col items-center justify-center gap-3 rounded-[20px] border border-dashed border-[#3B362C] bg-[#171613] p-6 text-[#9E9B93] hover:border-[#D4AF37]/60 hover:text-[#F4F1EA]"
               >
                 <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-[#2C2C2C] bg-[#1E1E1E] text-[#D4AF37]">
                   <Plus className="h-6 w-6" />
@@ -491,19 +668,27 @@ export default function App() {
         )}
       </main>
 
-      {/* Add / Edit Stalker Portal Modal */}
+      {/* Non-intrusive Obsidian Gold Toast */}
+      {toast && (
+        <div
+          role="status"
+          className="zen-fade-in pointer-events-none fixed bottom-8 left-1/2 z-40 -translate-x-1/2 rounded-xl border border-[#D4AF37]/50 bg-[#262215]/95 px-5 py-2.5 text-sm font-semibold text-[#F4F1EA] shadow-2xl"
+        >
+          {toast}
+        </div>
+      )}
+
       <AddPortalModal
         open={portalModalOpen}
         editingPortal={editingPortal}
-        settings={settings}
         onClose={() => {
           setPortalModalOpen(false);
           setEditingPortal(null);
+          waitAndFocus({ focusKey: recallFocus('home'), selector: 'main [data-focus-default="true"]' });
         }}
         onSave={handleSavePortal}
       />
 
-      {/* Full-Screen Dual-Engine Video Player */}
       {playback && (
         <VideoPlayerModal
           portal={playback.portal}
@@ -515,7 +700,8 @@ export default function App() {
             setPlayback((prev) => (prev ? { ...prev, item: nextItem } : null))
           }
           onSwitchEngine={handleSwitchEngine}
-          onClose={() => setPlayback(null)}
+          onSwitchFit={handleSwitchFit}
+          onClose={handleClosePlayer}
         />
       )}
     </div>

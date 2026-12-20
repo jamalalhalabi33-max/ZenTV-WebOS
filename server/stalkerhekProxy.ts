@@ -206,6 +206,68 @@ export async function fetchWithSafeRedirects(
   throw new Error('Too many redirects while resolving stream.');
 }
 
+function revertToTsIfLivePlay(rawUrl: string): string {
+  const lower = rawUrl.toLowerCase();
+  if (!lower.includes('/play/live.php')) return rawUrl;
+  const { basePath, query, fragment } = splitUrlParts(rawUrl);
+  if (!query) return rawUrl;
+  const pairs = parseQuery(query);
+  let changed = false;
+  const rebuilt = pairs.map(([k, v]) => {
+    if (k.toLowerCase() === 'extension' && (v.toLowerCase() === 'm3u8' || v.toLowerCase() === 'hls')) {
+      changed = true;
+      return `${k}=ts`;
+    }
+    return v ? `${k}=${v}` : k;
+  });
+  return changed ? `${basePath}?${rebuilt.join('&')}${fragment}` : rawUrl;
+}
+
+async function readProbeSample(response: globalThis.Response, maxBytes = 2048, timeoutMs = 4_500): Promise<Uint8Array> {
+  if (!response.body) return new Uint8Array(0);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    const readLoop = (async () => {
+      while (total < maxBytes) {
+        const { value, done } = await reader.read();
+        if (done || !value || !value.length) break;
+        chunks.push(value);
+        total += value.length;
+        if (total >= 189 && chunks[0][0] === 0x47) break;
+        const preview = Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '').trimStart();
+        if (preview.length >= 16 && (/^#EXTM3U/i.test(preview) || /^<!doctype|^<html|^\{/i.test(preview))) {
+          break;
+        }
+      }
+    })();
+
+    const deadline = new Promise<never>((_, reject) => {
+      timeoutId = setTimeout(() => {
+        void reader.cancel().catch(() => {});
+        reject(new Error('Probe read timed out'));
+      }, timeoutMs);
+    });
+
+    await Promise.race([readLoop, deadline]);
+  } catch {
+    // Return whatever sample bytes we collected before timeout/error.
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+    await reader.cancel().catch(() => {});
+  }
+
+  return total > 0 ? Buffer.concat(chunks) : new Uint8Array(0);
+}
+
+function isValidM3u8Text(text: string): boolean {
+  const cleaned = text.replace(/^\uFEFF/, '').trimStart();
+  return /^#EXTM3U/i.test(cleaned) || /#EXT-X-TARGETDURATION|#EXT-X-STREAM-INF|#EXTINF:/i.test(cleaned);
+}
+
 async function resolveBestStreamUrl(
   rawUrl: string,
   portal: StalkerPortal,
@@ -241,32 +303,36 @@ async function resolveBestStreamUrl(
     candidates = [...preferred, ...rest];
   }
 
+  let confirmedTsUrl: string | null = null;
+
   for (const candidate of candidates.slice(0, 7)) {
     try {
       const { response, finalUrl } = await fetchWithSafeRedirects(candidate.url, headers, {}, 6_500);
       if (!response.ok || !response.body) {
         continue;
       }
-      const reader = response.body.getReader();
-      const { value } = await reader.read();
-      await reader.cancel().catch(() => {});
-      if (!value) continue;
+      const sample = await readProbeSample(response, 2048, 4_500);
+      if (!sample.length) continue;
 
-      const kind = classifyBuffer(value);
+      const kind = classifyBuffer(sample);
       if (kind === 'hls') {
         hostStrategyCache.set(parsedOrigin, candidate.strategy);
         return { url: finalUrl, streamKind: 'hls', strategy: candidate.strategy };
       }
-      if (kind === 'mpegts' && candidate.strategy === 'original') {
-        // Keep checking other candidates to see if server also supports HLS
-        continue;
+      if (kind === 'mpegts' && !confirmedTsUrl) {
+        confirmedTsUrl = finalUrl;
       }
     } catch {
       // Try next HLS strategy
     }
   }
 
-  return { url: rawUrl, streamKind: 'mpegts', strategy: 'fallback-mpegts' };
+  // CRITICAL: if HLS probing failed, fall back to a working MPEG-TS URL rather than leaving extension=m3u8
+  return {
+    url: confirmedTsUrl || revertToTsIfLivePlay(rawUrl),
+    streamKind: 'mpegts',
+    strategy: 'fallback-mpegts',
+  };
 }
 
 export function rewriteM3u8Playlist(
@@ -277,6 +343,7 @@ export function rewriteM3u8Playlist(
 ): string {
   const lines = playlistText.split(/\r?\n/);
   const out: string[] = [];
+  let expectVariantPlaylist = false;
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -286,6 +353,9 @@ export function rewriteM3u8Playlist(
     }
 
     if (trimmed.startsWith('#')) {
+      if (/^#EXT-X-STREAM-INF/i.test(trimmed)) {
+        expectVariantPlaylist = true;
+      }
       // Rewrite URI="..." attributes inside EXT-X-KEY, EXT-X-MAP, EXT-X-MEDIA, etc.
       const rewritten = trimmed.replace(/URI="([^"]+)"/g, (_match, rawUri: string) => {
         try {
@@ -304,10 +374,12 @@ export function rewriteM3u8Playlist(
     // Media segment or child playlist line
     try {
       const abs = new URL(trimmed, basePlaylistUrl).toString();
-      const isPlaylist = /\.m3u8?(\?|$)/i.test(abs) || /^#EXT-X-STREAM-INF/i.test(out[out.length - 1] || '');
+      const isPlaylist = expectVariantPlaylist || /\.m3u8?(\?|$)/i.test(abs);
+      expectVariantPlaylist = false;
       const prefix = isPlaylist ? proxySubPrefix : proxySegPrefix;
       out.push(`${prefix}${encodeURIComponent(abs)}`);
     } catch {
+      expectVariantPlaylist = false;
       out.push(line);
     }
   }
@@ -360,7 +432,7 @@ export async function createStalkerHekSession(params: {
   };
 
   if (params.stalkerhekEnabled) {
-    // Active watchdog heartbeat every 25s so Stalker portals keep the token alive mid-stream
+    // Active watchdog heartbeat every 25s using latest session.portal token
     session.watchdogTimer = setInterval(() => {
       void sendWatchdogHeartbeat(session.portal);
     }, 25_000);
@@ -433,17 +505,30 @@ export async function handleIndexPlaylist(req: Request, res: Response): Promise<
     return;
   }
 
-  const headers = buildPortalHeaders(session.portal, session.portal.lastToken);
   let result: { response: globalThis.Response; finalUrl: string };
+  let text = '';
   try {
-    result = await fetchWithSafeRedirects(session.upstreamUrl, headers);
-    if ([401, 403, 404, 410].includes(result.response.status)) {
-      const refreshed = await refreshSessionLinkIfNeeded(session);
-      if (refreshed) {
-        result = await fetchWithSafeRedirects(
-          session.upstreamUrl,
-          buildPortalHeaders(session.portal, session.portal.lastToken)
-        );
+    result = await fetchWithSafeRedirects(
+      session.upstreamUrl,
+      buildPortalHeaders(session.portal, session.portal.lastToken)
+    );
+    if (result.response.ok) {
+      text = await result.response.text();
+    }
+    if (!result.response.ok || !isValidM3u8Text(text)) {
+      const shouldRefresh =
+        [401, 403, 404, 410].includes(result.response.status) || !isValidM3u8Text(text);
+      if (shouldRefresh) {
+        const refreshed = await refreshSessionLinkIfNeeded(session);
+        if (refreshed) {
+          result = await fetchWithSafeRedirects(
+            session.upstreamUrl,
+            buildPortalHeaders(session.portal, session.portal.lastToken)
+          );
+          if (result.response.ok) {
+            text = await result.response.text();
+          }
+        }
       }
     }
   } catch (err) {
@@ -451,12 +536,11 @@ export async function handleIndexPlaylist(req: Request, res: Response): Promise<
     return;
   }
 
-  if (!result.response.ok) {
-    res.status(result.response.status).send('Upstream returned an error');
+  if (!result.response.ok || !isValidM3u8Text(text)) {
+    res.status(result.response.ok ? 502 : result.response.status).send('Upstream returned an invalid playlist');
     return;
   }
 
-  const text = await result.response.text();
   session.lastRefreshedAt = Date.now();
   const { sub, seg } = getBasePrefix(req, session.id);
   const rewritten = rewriteM3u8Playlist(text, result.finalUrl, sub, seg);
@@ -489,6 +573,11 @@ export async function handleSubPlaylist(req: Request, res: Response): Promise<vo
       return;
     }
     const text = await response.text();
+    if (!isValidM3u8Text(text)) {
+      res.status(502).send('Upstream returned invalid sub-playlist');
+      return;
+    }
+    session.lastRefreshedAt = Date.now();
     const { sub, seg } = getBasePrefix(req, session.id);
     const rewritten = rewriteM3u8Playlist(text, finalUrl, sub, seg);
 
@@ -555,8 +644,17 @@ export async function handleMediaProxy(req: Request, res: Response, forceSession
     if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
 
     const nodeStream = Readable.fromWeb(response.body as unknown as import('stream/web').ReadableStream);
-    req.on('close', () => {
-      nodeStream.destroy();
+    nodeStream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(502).end();
+      } else {
+        res.destroy();
+      }
+    });
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        nodeStream.destroy();
+      }
     });
     nodeStream.pipe(res);
   } catch (err) {

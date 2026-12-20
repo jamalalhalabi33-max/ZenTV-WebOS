@@ -1,8 +1,9 @@
-import type { AppSettings, StalkerFavorite, StalkerPortal } from '../types';
+import type { AppSettings, FavoriteCategory, StalkerFavorite, StalkerPortal } from '../types';
 
 const KEYS = {
   portals: 'zentv_webos_portals_v1',
   favorites: 'zentv_webos_favorites_v1',
+  favoriteCategories: 'zentv_webos_favorite_categories_v1',
   settings: 'zentv_webos_settings_v1',
 };
 
@@ -22,9 +23,7 @@ export function getDefaultSettings(): AppSettings {
     playerEngine: isWebOsRuntime() ? 'lg-hardware' : 'web',
     stalkerhekEnabled: true,
     hlsModeEnabled: true,
-    defaultStbModel: 'MAG420',
-    startScreen: 'home',
-    proxyBaseUrl: isWebOsRuntime() ? 'http://127.0.0.1:17788' : '',
+    videoFit: 'contain',
   };
 }
 
@@ -35,8 +34,22 @@ export function loadSettings(): AppSettings {
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
     return {
-      ...defaults,
-      ...parsed,
+      playerEngine:
+        parsed.playerEngine === 'lg-hardware' || parsed.playerEngine === 'web'
+          ? parsed.playerEngine
+          : defaults.playerEngine,
+      stalkerhekEnabled:
+        typeof parsed.stalkerhekEnabled === 'boolean'
+          ? parsed.stalkerhekEnabled
+          : defaults.stalkerhekEnabled,
+      hlsModeEnabled:
+        typeof parsed.hlsModeEnabled === 'boolean'
+          ? parsed.hlsModeEnabled
+          : defaults.hlsModeEnabled,
+      videoFit:
+        parsed.videoFit === 'contain' || parsed.videoFit === 'fill' || parsed.videoFit === 'cover'
+          ? parsed.videoFit
+          : defaults.videoFit,
     };
   } catch {
     return defaults;
@@ -84,6 +97,25 @@ export function loadFavorites(): StalkerFavorite[] {
 export function saveFavorites(favorites: StalkerFavorite[]): void {
   try {
     localStorage.setItem(KEYS.favorites, JSON.stringify(favorites));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function loadFavoriteCategories(): FavoriteCategory[] {
+  try {
+    const raw = localStorage.getItem(KEYS.favoriteCategories);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as FavoriteCategory[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveFavoriteCategories(categories: FavoriteCategory[]): void {
+  try {
+    localStorage.setItem(KEYS.favoriteCategories, JSON.stringify(categories));
   } catch {
     // Ignore storage errors
   }

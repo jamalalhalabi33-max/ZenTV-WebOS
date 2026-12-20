@@ -6,12 +6,10 @@ export type StbModel = 'MAG420' | 'MAG424' | 'MAG322' | 'MAG254' | 'MAG250';
 
 export type PlayerEngine = 'web' | 'lg-hardware';
 
-export type StartScreen = 'home' | 'favorites' | 'settings';
+export type VideoFitMode = 'contain' | 'fill' | 'cover';
 
 export interface StbDeviceProfileInfo {
   model: StbModel;
-  label: string;
-  description: string;
   userAgent: string;
   xUserAgent: string;
   hwVersion: string;
@@ -23,8 +21,6 @@ export interface StbDeviceProfileInfo {
 export const STB_PROFILES: StbDeviceProfileInfo[] = [
   {
     model: 'MAG420',
-    label: 'MAG420',
-    description: 'Default · Portal 5.5.0 · Recommended',
     userAgent:
       'Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG420 stbapp ver: 7 rev: 572 Safari/533.3',
     xUserAgent: 'Model: MAG420; Link: WiFi',
@@ -36,8 +32,6 @@ export const STB_PROFILES: StbDeviceProfileInfo[] = [
   },
   {
     model: 'MAG424',
-    label: 'MAG424',
-    description: '4K HEVC · Portal 5.5.0',
     userAgent:
       'Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG424 stbapp ver: 7 rev: 572 Safari/533.3',
     xUserAgent: 'Model: MAG424; Link: WiFi',
@@ -49,8 +43,6 @@ export const STB_PROFILES: StbDeviceProfileInfo[] = [
   },
   {
     model: 'MAG322',
-    label: 'MAG322',
-    description: 'Classic HD · Portal 5.5.0',
     userAgent:
       'Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG322 stbapp ver: 4 rev: 2721 Safari/533.3',
     xUserAgent: 'Model: MAG322; Link: WiFi',
@@ -62,8 +54,6 @@ export const STB_PROFILES: StbDeviceProfileInfo[] = [
   },
   {
     model: 'MAG254',
-    label: 'MAG254',
-    description: 'Legacy Broadcom · Portal 5.5.0',
     userAgent:
       'Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 4 rev: 2721 Mobile Safari/533.3',
     xUserAgent: 'Model: MAG254; Link: WiFi',
@@ -75,8 +65,6 @@ export const STB_PROFILES: StbDeviceProfileInfo[] = [
   },
   {
     model: 'MAG250',
-    label: 'MAG250',
-    description: 'Legacy Portal 5.1.0',
     userAgent:
       'Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3',
     xUserAgent: 'Model: MAG250; Link: WiFi',
@@ -97,7 +85,7 @@ export interface StalkerPortal {
   serialNumber: string;
   deviceId: string;
   lastToken: string | null;
-  stbModel: StbModel;
+  stbModel?: StbModel;
   createdAt: number;
 }
 
@@ -149,13 +137,21 @@ export interface StalkerFavorite {
   createdAt: number;
 }
 
+export interface FavoriteCategory {
+  id: string;
+  portalId: string;
+  portalName: string;
+  mediaType: StalkerMediaType;
+  categoryId: string;
+  title: string;
+  createdAt: number;
+}
+
 export interface AppSettings {
   playerEngine: PlayerEngine;
   stalkerhekEnabled: boolean;
   hlsModeEnabled: boolean;
-  defaultStbModel: StbModel;
-  startScreen: StartScreen;
-  proxyBaseUrl: string;
+  videoFit: VideoFitMode;
 }
 
 export interface ResolvedStreamInfo {

@@ -359,16 +359,33 @@ async function fetchJsonWithTimeout(url: string, headers: Record<string, string>
   }
 }
 
+function detectHintedStbModel(profJs: Record<string, unknown>): StbModel | null {
+  const candidates = [
+    profJs.stb_type,
+    profJs.default_stb_type,
+    profJs.model,
+    profJs.allowed_stb_types,
+  ];
+  for (const raw of candidates) {
+    const text = Array.isArray(raw) ? raw.join(' ') : String(raw || '');
+    const upper = text.toUpperCase();
+    for (const p of STB_PROFILES) {
+      if (upper.includes(p.model)) return p.model;
+    }
+  }
+  return null;
+}
+
 export async function authenticatePortal(portal: StalkerPortal): Promise<PortalAuthResult> {
   const mac = normalizeMac(portal.macAddress);
   if (!mac) {
-    throw new Error('Invalid MAC address. Use format 00:1A:79:XX:XX:XX.');
+    throw new Error('Invalid MAC address.');
   }
 
   const normalizedUrl = normalizePortalInput(portal.portalUrl);
   const candidates = buildEndpointCandidates(normalizedUrl, portal.endpointUrl);
   if (!candidates.length) {
-    throw new Error('Enter a valid Stalker Portal URL.');
+    throw new Error('Invalid Portal URL.');
   }
 
   const serialNumber = portal.serialNumber || deriveSerialNumber(mac);
@@ -376,9 +393,11 @@ export async function authenticatePortal(portal: StalkerPortal): Promise<PortalA
   const modelsToTry = getStbFallbackOrder(portal.stbModel);
 
   let lastError = 'Could not reach portal endpoint.';
+  let fallbackResult: PortalAuthResult | null = null;
 
   for (const endpoint of candidates) {
-    for (const profile of modelsToTry.slice(0, 2)) {
+    let endpointResponded = false;
+    for (const profile of modelsToTry) {
       const candidatePortal: StalkerPortal = {
         ...portal,
         portalUrl: normalizedUrl,
@@ -395,6 +414,7 @@ export async function authenticatePortal(portal: StalkerPortal): Promise<PortalA
         )}&JsHttpRequest=1-xml`;
 
         const hs = await fetchJsonWithTimeout(handshakeUrl, headers);
+        endpointResponded = true;
         const js = (hs.js && typeof hs.js === 'object' ? hs.js : {}) as Record<string, unknown>;
         const token = String(js.token || portal.lastToken || '').trim();
         if (!token) {
@@ -404,6 +424,9 @@ export async function authenticatePortal(portal: StalkerPortal): Promise<PortalA
 
         const authedHeaders = buildPortalHeaders(candidatePortal, token);
         let watchdogTimeoutSec = 25;
+        let profileVerified = false;
+        let resolvedModel: StbModel = profile.model;
+
         try {
           const metrics = encodeURIComponent(
             JSON.stringify({
@@ -432,26 +455,54 @@ export async function authenticatePortal(portal: StalkerPortal): Promise<PortalA
           if (Number.isFinite(wt) && wt >= 10 && wt <= 180) {
             watchdogTimeoutSec = Math.round(wt);
           }
+          const status = profJs.status;
+          const hasProfileData =
+            Boolean(profJs.id) ||
+            Boolean(profJs.mac) ||
+            Boolean(profJs.watchdog_timeout) ||
+            status === 0 ||
+            status === '0' ||
+            status === 1 ||
+            status === '1';
+
+          if (hasProfileData && !profJs.msg) {
+            profileVerified = true;
+            const hinted = detectHintedStbModel(profJs);
+            if (hinted) resolvedModel = hinted;
+          }
         } catch {
-          // Some portals omit or ignore get_profile while still serving categories/channels.
+          // Some portals omit get_profile while still accepting valid tokens.
         }
 
-        const updatedPortal: StalkerPortal = {
-          ...candidatePortal,
-          endpointUrl: endpoint,
-          lastToken: token,
-          stbModel: profile.model,
-        };
-        return {
-          portal: updatedPortal,
+        const result: PortalAuthResult = {
+          portal: {
+            ...candidatePortal,
+            endpointUrl: endpoint,
+            lastToken: token,
+            stbModel: resolvedModel,
+          },
           endpointUrl: endpoint,
           token,
-          stbModel: profile.model,
+          stbModel: resolvedModel,
           watchdogTimeoutSec,
         };
+
+        if (profileVerified) {
+          return result;
+        }
+        if (!fallbackResult) {
+          fallbackResult = result;
+        }
       } catch (err) {
         lastError = err instanceof Error ? err.message : String(err);
+        // Stop retrying other STB models on a dead/unreachable endpoint URL.
+        if (!endpointResponded && /ENOTFOUND|ECONNREFUSED|timed out|HTTP 404|HTTP 405|Unexpected token/i.test(lastError)) {
+          break;
+        }
       }
+    }
+    if (fallbackResult) {
+      return fallbackResult;
     }
   }
 

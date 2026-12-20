@@ -82,36 +82,44 @@ body,
   font-family: "Cairo", "Plus Jakarta Sans", sans-serif;
 }
 
-/* Smooth LG webOS D-pad Focus System */
+/* Smooth LG webOS D-pad Focus System (1:1 ZenTV bg_card_channel / fav drawables) */
 [data-focusable="true"] {
   outline: none;
   transition:
-    transform 160ms cubic-bezier(0.16, 1, 0.3, 1),
-    background-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
-    border-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
-    box-shadow 160ms cubic-bezier(0.16, 1, 0.3, 1),
-    color 160ms cubic-bezier(0.16, 1, 0.3, 1);
+    transform 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    color 150ms cubic-bezier(0.16, 1, 0.3, 1);
   will-change: transform;
 }
 
 [data-focusable="true"][data-focused="true"],
 [data-focusable="true"]:focus-visible {
-  border-color: var(--zen-gold) !important;
-  box-shadow: 0 0 0 2px var(--zen-gold), 0 10px 28px rgba(0, 0, 0, 0.55), 0 0 22px var(--zen-gold-glow);
-  transform: scale(1.02);
+  border-color: #ECC856 !important;
+  background-color: #282520;
+  box-shadow: 0 0 0 2px #ECC856, 0 10px 28px rgba(0, 0, 0, 0.55), 0 0 22px rgba(212, 175, 55, 0.24);
+  transform: scale(1.022);
   z-index: 20;
+}
+
+[data-focusable="true"][data-card-variant="gold"][data-focused="true"],
+[data-focusable="true"][data-card-variant="gold"]:focus-visible {
+  border-color: #FFE074 !important;
+  background-color: #3A3219 !important;
+  box-shadow: 0 0 0 2.5px #FFE074, 0 12px 30px rgba(0, 0, 0, 0.6), 0 0 26px rgba(255, 224, 116, 0.28);
 }
 
 [data-focusable="true"][data-focused="true"][data-focus-scale="subtle"],
 [data-focusable="true"]:focus-visible[data-focus-scale="subtle"] {
-  transform: scale(1.008);
-  box-shadow: 0 0 0 1.5px var(--zen-gold), 0 8px 20px rgba(0, 0, 0, 0.45);
+  transform: scale(1.012);
+  box-shadow: 0 0 0 2px #ECC856, 0 8px 22px rgba(0, 0, 0, 0.48);
 }
 
 [data-focusable="true"][data-focused="true"][data-focus-scale="none"],
 [data-focusable="true"]:focus-visible[data-focus-scale="none"] {
   transform: none;
-  box-shadow: 0 0 0 1.5px var(--zen-gold), 0 0 18px var(--zen-gold-glow);
+  box-shadow: 0 0 0 1.5px #ECC856, 0 0 18px var(--zen-gold-glow);
 }
 
 input[data-focusable="true"][data-focused="true"],
