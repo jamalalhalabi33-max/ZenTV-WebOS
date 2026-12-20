@@ -20,6 +20,16 @@ import {
   handleMediaProxy,
   handleSubPlaylist,
 } from './server/stalkerhekProxy.ts';
+import {
+  destroyMatchSession,
+  fetchTodayMatches,
+  handleMatchEmbedProxy,
+  handleMatchImageProxy,
+  handleMatchIndexPlaylist,
+  handleMatchSegmentProxy,
+  handleMatchSubPlaylist,
+  resolveMatchStreams,
+} from './server/matchesEngine.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -226,6 +236,43 @@ app.get('/api/stalker/image', async (req, res) => {
   } catch {
     res.status(502).end();
   }
+});
+
+// Matches API & Referer/Origin HLS Proxy Routes (ZenTV fabor-tv.to/fabor5/ source)
+app.get('/api/matches', async (_req, res) => {
+  try {
+    const data = await fetchTodayMatches();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(data);
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to load matches.' });
+  }
+});
+
+app.post('/api/matches/resolve', async (req, res) => {
+  try {
+    const watchUrl = String(req.body?.watchUrl || '').trim();
+    const externalMatchId = req.body?.externalMatchId ? String(req.body.externalMatchId) : '';
+    const matchCardId = req.body?.matchCardId ? String(req.body.matchCardId) : '';
+    if (!watchUrl) {
+      res.status(400).json({ error: 'Missing watchUrl.' });
+      return;
+    }
+    const result = await resolveMatchStreams({ watchUrl, externalMatchId, matchCardId });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to resolve match streams.' });
+  }
+});
+
+app.get('/api/matches/proxy/:sessionId/:serverIdx/index.m3u8', handleMatchIndexPlaylist);
+app.get('/api/matches/proxy/:sessionId/:serverIdx/sub', handleMatchSubPlaylist);
+app.get('/api/matches/proxy/:sessionId/:serverIdx/seg', handleMatchSegmentProxy);
+app.get('/api/matches/embed', handleMatchEmbedProxy);
+app.get('/api/matches/image', handleMatchImageProxy);
+app.delete('/api/matches/session/:sessionId', (req, res) => {
+  const removed = destroyMatchSession(String(req.params.sessionId || ''));
+  res.json({ ok: removed });
 });
 
 async function start() {

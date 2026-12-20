@@ -994,6 +994,204 @@ function startProxyServer() {
         .catch(function () { if (!res.headersSent) { res.writeHead(404); res.end(); } });
     }
 
+    // --- Matches Tab API & Proxy Routes (fabor-tv.to/fabor5/) ---
+    if (pathname === '/api/matches' && req.method === 'GET') {
+      return fetchMatchesBoard()
+        .then(function (data) { sendJson(res, 200, data); })
+        .catch(function (e) { sendJson(res, 502, { error: e.message || 'Failed to load matches' }); });
+    }
+
+    if (pathname === '/api/matches/resolve' && req.method === 'POST') {
+      return readJsonBody(req)
+        .then(function (b) {
+          if (!b || !b.watchUrl) throw new Error('Missing watchUrl');
+          return resolveMatchStreamsWebOs(String(b.watchUrl), String(b.externalMatchId || ''), String(b.matchCardId || ''));
+        })
+        .then(function (result) { sendJson(res, 200, result); })
+        .catch(function (e) { sendJson(res, 400, { error: e.message || 'Failed to resolve match streams' }); });
+    }
+
+    const mDel = pathname.match(/^\/api\/matches\/session\/([^/]+)$/);
+    if (mDel && req.method === 'DELETE') {
+      const removed = matchSessions.delete(mDel[1]);
+      return sendJson(res, 200, { ok: removed });
+    }
+
+    const mPl = pathname.match(/^\/api\/matches\/proxy\/([^/]+)\/(\d+)\/(index\.m3u8|sub)$/);
+    if (mPl) {
+      const sid = mPl[1];
+      const sIdx = Number(mPl[2] || 0);
+      const isIdx = mPl[3] === 'index.m3u8';
+      const ms = matchSessions.get(sid);
+      const srv = ms && ms.servers[sIdx];
+      if (!ms || !srv) { res.writeHead(404); return res.end('Match session expired'); }
+      const origin = 'http://127.0.0.1:' + PROXY_PORT;
+      const subPre = origin + '/api/matches/proxy/' + sid + '/' + sIdx + '/sub?url=';
+      const segPre = origin + '/api/matches/proxy/' + sid + '/' + sIdx + '/seg?url=';
+      const hdrs = {
+        'User-Agent': MATCHES_UA,
+        Referer: srv.referer,
+        Origin: srv.origin,
+        Accept: '*/*',
+        'Accept-Encoding': 'identity',
+      };
+      if (isIdx) {
+        const candidates = [srv.streamUrl].concat(srv.fallbackUrls || []);
+        const requested = parsed.query.u != null ? Number(parsed.query.u) : -1;
+        const ordered = (requested >= 0 && requested < candidates.length)
+          ? [candidates[requested]].concat(candidates.filter(function (_u, i) { return i !== requested; }))
+          : candidates;
+        let ci = 0;
+        let lastCode = 502;
+        const tryNext = function () {
+          if (ci >= ordered.length) { res.writeHead(lastCode >= 400 ? lastCode : 502); return res.end('Match server unavailable'); }
+          const u = ordered[ci++];
+          return fetchText(u, hdrs, 12000).then(function (out) {
+            lastCode = out.status;
+            if (out.status < 200 || out.status >= 300 || !isValidM3u8(out.text)) return tryNext();
+            ms.lastUsedAt = Date.now();
+            res.writeHead(200, {
+              'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+              'Cache-Control': 'no-store',
+              'Access-Control-Allow-Origin': '*',
+            });
+            res.end(rewriteM3u8(out.text, out.finalUrl, subPre, segPre));
+          }).catch(tryNext);
+        };
+        return tryNext();
+      } else {
+        const t = String(parsed.query.url || '');
+        if (!t) { res.writeHead(400); return res.end('Missing url'); }
+        return fetchText(t, hdrs, 15000).then(function (out) {
+          if (out.status < 200 || out.status >= 300 || !isValidM3u8(out.text)) {
+            res.writeHead(out.status >= 400 ? out.status : 502); return res.end('Invalid sub-playlist');
+          }
+          ms.lastUsedAt = Date.now();
+          res.writeHead(200, {
+            'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'Access-Control-Allow-Origin': '*',
+          });
+          res.end(rewriteM3u8(out.text, out.finalUrl, subPre, segPre));
+        }).catch(function (e) { if (!res.headersSent) { res.writeHead(502); res.end(e.message); } });
+      }
+    }
+
+    const mSeg = pathname.match(/^\/api\/matches\/proxy\/([^/]+)\/(\d+)\/seg$/);
+    if (mSeg) {
+      const sid = mSeg[1];
+      const sIdx = Number(mSeg[2] || 0);
+      const ms = matchSessions.get(sid);
+      const srv = ms && ms.servers[sIdx];
+      if (!ms || !srv) { res.writeHead(404); return res.end('Match session expired'); }
+      const t = String(parsed.query.url || '');
+      if (!t) { res.writeHead(400); return res.end('Missing url'); }
+      const hdrs = {
+        'User-Agent': MATCHES_UA,
+        Referer: srv.referer,
+        Origin: srv.origin,
+        Accept: '*/*',
+        'Accept-Encoding': 'identity',
+      };
+      if (req.headers.range) hdrs.Range = req.headers.range;
+      return rawRequest(t, hdrs, 25000, 5).then(function (out) {
+        ms.lastUsedAt = Date.now();
+        const rh = { 'Access-Control-Allow-Origin': '*' };
+        ['content-type', 'content-length', 'content-range', 'accept-ranges'].forEach(function (k) {
+          if (out.res.headers[k]) rh[k] = out.res.headers[k];
+        });
+        res.writeHead(out.res.statusCode || 200, rh);
+        out.res.on('error', function () {
+          if (!res.headersSent) { res.writeHead(502); res.end(); }
+          else { res.destroy(); }
+        });
+        res.on('close', function () { if (!res.writableEnded) out.res.destroy(); });
+        out.res.pipe(res);
+      }).catch(function (e) { if (!res.headersSent) { res.writeHead(502); res.end(e.message); } });
+    }
+
+    if (pathname === '/api/matches/image') {
+      const t = String(parsed.query.url || '');
+      if (!t) { res.writeHead(400); return res.end(); }
+      const hdrs = {
+        'User-Agent': MATCHES_UA,
+        Referer: t.indexOf('siretv.net') !== -1 ? 'https://siretv.net/' : MATCHES_ORIGIN,
+      };
+      return rawRequest(t, hdrs, 8000, 3).then(function (out) {
+        const ct = String(out.res.headers['content-type'] || '');
+        if (ct && ct.indexOf('image/') !== 0) {
+          out.res.resume(); res.writeHead(415); return res.end();
+        }
+        res.writeHead(out.res.statusCode || 200, {
+          'Content-Type': ct || 'image/png',
+          'Access-Control-Allow-Origin': '*',
+          'Cache-Control': 'public, max-age=86400',
+        });
+        out.res.on('error', function () { res.destroy(); });
+        res.on('close', function () { if (!res.writableEnded) out.res.destroy(); });
+        out.res.pipe(res);
+      }).catch(function () { if (!res.headersSent) { res.writeHead(404); res.end(); } });
+    }
+
+    if (pathname === '/api/matches/embed' && req.method === 'GET') {
+      const target = String(parsed.query.url || '').trim();
+      const rawRef = String(parsed.query.ref || '').trim();
+      if (!target) { res.writeHead(400); return res.end('Missing url'); }
+      const pTarget = urlMod.parse(target);
+      if (pTarget.protocol !== 'http:' && pTarget.protocol !== 'https:') {
+        res.writeHead(400); return res.end('Invalid url');
+      }
+      let referer = MATCHES_ORIGIN;
+      if (rawRef) {
+        const pRef = urlMod.parse(rawRef);
+        if (pRef.protocol === 'http:' || pRef.protocol === 'https:') referer = rawRef;
+      }
+      return fetchText(target, {
+        'User-Agent': MATCHES_UA,
+        Accept: 'text/html,application/xhtml+xml,*/*',
+        Referer: referer,
+      }, 15000).then(function (out) {
+        if (out.status < 200 || out.status >= 300) {
+          res.writeHead(out.status || 502); return res.end('Embed unavailable');
+        }
+        const finalParsed = urlMod.parse(out.finalUrl);
+        const embOrigin = (finalParsed.protocol || 'https:') + '//' + (finalParsed.host || '');
+        const adRe = /b7e2d91f|llvpn\.com|tag\.min\.js|disable-devtools|DisableDevtool|telegram|t\.me\/|betting|googlesyndication|doubleclick|popunder|adsterra/i;
+        let cleaned = out.text.replace(/<script\b[^>]*>(?:(?!<\/script>)[\s\S])*?<\/script>/gi, function (tag) {
+          return adRe.test(tag) ? '' : tag;
+        });
+        cleaned = cleaned.replace(/<base\b[^>]*>/gi, '');
+        const escBase = out.finalUrl.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const originLit = JSON.stringify(embOrigin).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
+        const inj = '<base href="' + escBase + '">' +
+          '<style>html,body{margin:0!important;padding:0!important;width:100vw!important;height:100vh!important;overflow:hidden!important;background:#000!important}' +
+          '.player-container,#rmpPlayer,video{width:100vw!important;height:100vh!important;object-fit:contain!important;background:#000!important}' +
+          '.embed-btn,#embedModal,.albaplayer_name,[class*="telegram"],[id*="telegram"],[class*="promo"],[class*="betting"],a[href*="t.me/"]{display:none!important;visibility:hidden!important;pointer-events:none!important}' +
+          '.rmp-control-bar,.rmp-module-area,.rmp-overlay-button{opacity:0;transition:opacity 150ms ease}' +
+          'body.zen-controls-open .rmp-control-bar,body.zen-controls-open .rmp-module-area{opacity:1}</style>' +
+          '<script>(function(){window.__isTV=true;window.open=function(){return null;};var EO=' + originLit + ';' +
+          'var AR=/b7e2d91f|llvpn\\.com|tag\\.min\\.js|telegram|t\\.me\\/|betting|googlesyndication|doubleclick|popunder|adsterra/i;' +
+          '["localStorage","sessionStorage"].forEach(function(n){try{window[n].setItem("__z","1");window[n].removeItem("__z");}catch(_e){var s={};try{Object.defineProperty(window,n,{value:{getItem:function(k){return s[k]||null;},setItem:function(k,v){s[k]=String(v);},removeItem:function(k){delete s[k];},clear:function(){s={};},key:function(i){return Object.keys(s)[i]||null;},get length(){return Object.keys(s).length;}},configurable:true});}catch(_e2){}}});' +
+          'if(typeof window.fetch==="function"){var of=window.fetch;window.fetch=function(u,o){if(typeof u==="string"&&u.charAt(0)==="/"&&u.charAt(1)!=="/"){if(AR.test(u))return Promise.resolve(new Response("",{status:204}));u=EO+u;}else if(typeof u==="string"&&AR.test(u)){return Promise.resolve(new Response("",{status:204}));}return of.call(this,u,o);};}' +
+          'var oo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){if(typeof u==="string"&&u.charAt(0)==="/"&&u.charAt(1)!=="/"){arguments[1]=EO+u;}return oo.apply(this,arguments);};' +
+          'var oa=Node.prototype.appendChild;Node.prototype.appendChild=function(n){if(n&&n.tagName){var t=n.tagName.toUpperCase();if(t==="SCRIPT"&&AR.test(n.src||n.textContent||""))return n;if(t==="IFRAME"&&AR.test(n.src||""))return n;if(t==="A"&&/t\\.me\\/|telegram/i.test(n.href||""))return n;}return oa.call(this,n);};' +
+          'var ht=null;function wk(){if(!document.body)return;document.body.classList.add("zen-controls-open");if(ht)clearTimeout(ht);ht=setTimeout(function(){document.body.classList.remove("zen-controls-open");},2000);}' +
+          '["mousemove","keydown","touchstart"].forEach(function(e){window.addEventListener(e,wk,{passive:true});});' +
+          'function ap(v){if(!v||v.__za)return;v.__za=true;v.autoplay=true;v.playsInline=true;var p=v.play();if(p&&p.catch){p.catch(function(){v.muted=true;var p2=v.play();if(p2&&p2.catch)p2.catch(function(){});var um=function(){v.muted=false;window.removeEventListener("pointerdown",um,true);window.removeEventListener("keydown",um,true);};window.addEventListener("pointerdown",um,true);window.addEventListener("keydown",um,true);});}}' +
+          'function sw(){var vs=document.querySelectorAll("video");for(var i=0;i<vs.length;i++)ap(vs[i]);var ds=document.querySelectorAll("div,section,aside");for(var j=0;j<ds.length;j++){var el=ds[j];if(!el||el.querySelector("video"))continue;var tx=el.textContent||"";if(tx.length>0&&tx.length<400&&/Top Betting Channel|Football Betting Predictions|subscribers earning daily/i.test(tx))el.remove();}}' +
+          'new MutationObserver(sw).observe(document.documentElement,{childList:true,subtree:true});document.addEventListener("DOMContentLoaded",sw);setInterval(sw,800);})();</script>';
+        const finalHtml = /<head\b[^>]*>/i.test(cleaned)
+          ? cleaned.replace(/<head\b[^>]*>/i, function (m) { return m + '\n' + inj; })
+          : inj + '\n' + cleaned;
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Referrer-Policy': 'no-referrer',
+        });
+        res.end(finalHtml);
+      }).catch(function (e) { if (!res.headersSent) { res.writeHead(502); res.end(e.message); } });
+    }
+
     res.writeHead(404);
     res.end('Not found');
   });
@@ -1007,6 +1205,377 @@ function startProxyServer() {
   });
 }
 
+// --- Zero-dependency Matches Engine (fabor-tv.to/fabor5/ + siretv fallback) ---
+const MATCHES_URL = 'https://fabor-tv.to/fabor5/';
+const MATCHES_ORIGIN = 'https://fabor-tv.to/';
+const MATCHES_BOARD_API = 'https://siretv.net/api/board';
+const MATCHES_UA = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+const DEFAULT_MATCH_DOMAINS = [
+  'https://jqyjghfms1mu8zcd1.livekooravip.com/',
+  'https://912ac5c8a38e08cd2.livekooravip.com/',
+  'https://65ddcb63cafd3.livekooravip.com/',
+];
+const matchSessions = new Map();
+
+function cleanMatchText(raw) {
+  return String(raw || '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&#039;|&#39;/gi, "'")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#8211;|&ndash;/gi, '-')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeMatchImg(raw) {
+  const t = String(raw || '').trim();
+  if (!t) return '';
+  if (t.indexOf('//') === 0) return 'https:' + t;
+  if (t.charAt(0) === '/') {
+    const o = t.toLowerCase().indexOf('/uploads/teams/') === 0 ? 'https://siretv.net' : 'https://fabor-tv.to';
+    return o + t;
+  }
+  return t;
+}
+
+function extractMatchLogo(html) {
+  if (!html) return '';
+  const ds = (html.match(/<img[^>]+?data-src=["']([^"']+)["']/i) || [])[1] || '';
+  const sr = (html.match(/<img[^>]+?src=["']([^"']+)["']/i) || [])[1] || '';
+  const fb = (html.match(/<img[^>]+?(?:data-src|src)=["']([^"']+)["']/i) || [])[1] || '';
+  const chosen = (ds && ds.toLowerCase().indexOf('data:image/gif') !== 0)
+    ? ds
+    : (sr && sr.toLowerCase().indexOf('data:image/gif') !== 0) ? sr : fb;
+  return normalizeMatchImg(chosen);
+}
+
+function extractExtMatchId(u) {
+  if (!u) return null;
+  const q = u.match(/[?&](?:m|match)=(\d+)/);
+  if (q && q[1]) return q[1];
+  const p = u.match(/\/(\d+)\/?(?:\?.*)?$/);
+  return (p && p[1]) ? p[1] : null;
+}
+
+function parseMatchEpoch(rawIso) {
+  const clean = String(rawIso || '').trim();
+  if (!clean) return 0;
+  let iso = clean.replace(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})/, '$1T$2');
+  iso = iso.replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
+  const ms = Date.parse(iso);
+  return (isFinite(ms) && ms > 0) ? ms : 0;
+}
+
+function formatHHMM(epochMs, rawText) {
+  if (epochMs > 0) {
+    const d = new Date(epochMs);
+    if (!isNaN(d.getTime())) {
+      return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
+    }
+  }
+  const clean = String(rawText || '').trim();
+  const m12 = clean.match(/^(\d{1,2}):(\d{2})\s*([AaPp][Mm])$/);
+  if (m12) {
+    let h = Number(m12[1]);
+    const pm = m12[3].toLowerCase() === 'pm';
+    if (pm && h < 12) h += 12;
+    if (!pm && h === 12) h = 0;
+    return ('0' + h).slice(-2) + ':' + m12[2];
+  }
+  return clean || 'TBD';
+}
+
+function parseMatchesHtml(html) {
+  if (!html) return [];
+  const parts = html.split('<div class="AY_Match');
+  if (parts.length > 1) {
+    const out = [];
+    const seen = {};
+    for (let i = 1; i < parts.length; i++) {
+      const block = '<div class="AY_Match' + parts[i].split('<div class="AYa')[0];
+      const hm = block.match(/<div class="AY_Match([^"]*)"([^>]*)>/);
+      const clsStr = ((hm && hm[1]) || '').toLowerCase();
+      const cls = {};
+      clsStr.split(/\s+/).forEach(function (c) { if (c) cls[c] = true; });
+      const attrs = (hm && hm[2]) || '';
+      const idAttr = (attrs.match(/id="([^"]+)"/) || [])[1] || '';
+      const startAttr = (attrs.match(/data-start="([^"]+)"/) || [])[1] || '';
+      const tm1 = (block.match(/<div class=['"]MT_Team TM1['"]>([\s\S]*?)<div class=["']MT_Data["']>/) || [])[1] || '';
+      const tm2 = (block.match(/<div class=['"]MT_Team TM2['"]>([\s\S]*?)(?:<div class=["']MT_Info["']|<a\s+href=)/) || [])[1] || '';
+      const db = (block.match(/<div class=["']MT_Data["']>([\s\S]*?)<div class=['"]MT_Team TM2['"]>/) || [])[1] || '';
+      const homeLogo = extractMatchLogo(tm1);
+      const awayLogo = extractMatchLogo(tm2);
+      const homeName = cleanMatchText((tm1.match(/<div class=['"]TM_Name['"]>([\s\S]*?)<\/div>/) || [])[1] || '');
+      const awayName = cleanMatchText((tm2.match(/<div class=['"]TM_Name['"]>([\s\S]*?)<\/div>/) || [])[1] || '');
+      const rawStat = cleanMatchText((db.match(/<div class=['"]MT_Stat['"]>([\s\S]*?)<\/div>/) || [])[1] || '');
+      const goals = [];
+      db.replace(/<span class=["'][^"']*\bRS-goals\b[^"']*["']>([\s\S]*?)<\/span>/g, function (_m, g) {
+        goals.push(cleanMatchText(g));
+        return '';
+      });
+      const startIso = (db.match(/<span class=['"]MT_Time['"][^>]*data-start=["']([^"']+)["']/) || [])[1] || startAttr;
+      const rawTime = cleanMatchText((db.match(/<span class=['"]MT_Time['"][^>]*>([\s\S]*?)<\/span>/) || [])[1] || '');
+      let status = 'not_started';
+      if (cls.finished || cls.ended || rawStat.indexOf('انتهت') !== -1 || rawStat.toUpperCase() === 'FT' || rawStat.indexOf('ملغاة') !== -1) {
+        status = 'finished';
+      } else if (cls.live || cls.started || cls['match-break'] || rawStat.indexOf('مباشر') !== -1 || rawStat.indexOf('جاري') !== -1 || rawStat.indexOf('الشوط') !== -1) {
+        status = 'live';
+      } else if (cls['comming-soon'] || cls['coming-soon'] || rawStat.indexOf('قريباً') !== -1 || rawStat.indexOf('قريبا') !== -1) {
+        status = 'coming_soon';
+      }
+      const hmHref = block.match(/<a\s+href=["']([^"']+)["']([^>]*)>\s*<div class=['"]MT_Mask['"]>/);
+      let watchUrl = ((hmHref && hmHref[1]) || '').trim();
+      if (watchUrl && !/^https?:\/\//i.test(watchUrl)) watchUrl = 'https://fabor-tv.to/' + watchUrl.replace(/^\/+/, '');
+      if (!watchUrl || (!homeLogo && !awayLogo && !homeName)) continue;
+      const extId = extractExtMatchId(watchUrl) || '';
+      const stableId = idAttr || extId || ('match_' + i + '_' + crypto.createHash('md5').update(watchUrl).digest('hex').slice(0, 8));
+      if (seen[stableId]) continue;
+      seen[stableId] = true;
+      const startMs = parseMatchEpoch(startIso);
+      out.push({
+        id: stableId,
+        externalMatchId: extId,
+        homeName: homeName,
+        awayName: awayName,
+        homeLogo: homeLogo,
+        awayLogo: awayLogo,
+        homeScore: (goals[0] && goals[0] !== '-') ? goals[0] : null,
+        awayScore: (goals[1] && goals[1] !== '-') ? goals[1] : null,
+        rawTimeText: rawTime,
+        startEpochMs: startMs,
+        localTimeText: formatHHMM(startMs, rawTime),
+        status: status,
+        watchUrl: watchUrl,
+        leagueName: '',
+      });
+    }
+    if (out.length > 0) return out;
+  }
+  return [];
+}
+
+function fetchMatchesBoard() {
+  return fetchText(MATCHES_URL, {
+    'User-Agent': MATCHES_UA,
+    Accept: 'text/html,application/xhtml+xml,*/*',
+    Referer: MATCHES_ORIGIN,
+    'Cache-Control': 'no-cache',
+  }, 15000).then(function (r) {
+    if (r.status < 200 || r.status >= 300) throw new Error('Match source returned HTTP ' + r.status);
+    return { matches: parseMatchesHtml(r.text), fetchedAt: Date.now() };
+  });
+}
+
+function xorDecodeB64(b64, key) {
+  const raw = Buffer.from(b64, 'base64');
+  const out = Buffer.alloc(raw.length);
+  for (let i = 0; i < raw.length; i++) {
+    out[i] = raw[i] ^ key.charCodeAt(i % key.length);
+  }
+  return out.toString('utf8');
+}
+
+function buildMatchCandidateUrls(rawPath, secret, activeDomains, cfDomains, cfPools) {
+  const sid = crypto.randomBytes(16).toString('hex');
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  let nonce = '';
+  const nb = crypto.randomBytes(10);
+  for (let i = 0; i < 10; i++) nonce += chars.charAt(nb[i] % chars.length);
+  const ts = Math.floor(Date.now() / 1000);
+  const path = String(rawPath || '').replace(/^\/+/, '');
+  function signDirect(u) {
+    if (/cloudfront\.net/i.test(u) && u.indexOf('/kooora/') !== -1) {
+      const clean = u.split('?')[0];
+      const parsed = urlMod.parse(clean);
+      let tp = (parsed.pathname || '').split('/').filter(Boolean).join('/');
+      if (/\.m3u8$/i.test(tp)) tp = tp.slice(0, -5);
+      const tok = crypto.createHash('md5').update(tp + sid + secret).digest('hex');
+      return clean + '?ts=' + ts + '&nonce=' + nonce + '&token=' + tok + '&sid=' + sid;
+    }
+    return u;
+  }
+  const cfw = path.match(/^(cfw\d+)\/(.+)$/);
+  if (cfw && cfPools[cfw[1]] && cfPools[cfw[1]].length > 0) {
+    const suf = cfw[2].replace(/^\/+/, '');
+    return cfPools[cfw[1]].map(function (b) {
+      return signDirect(b.replace(/\/+$/, '') + '/kooora/' + suf);
+    });
+  }
+  if (/^https?:\/\//i.test(path)) return [signDirect(path)];
+  let stripped = path;
+  if (stripped.indexOf('kooora/') === 0) stripped = stripped.slice(7);
+  if (stripped.indexOf('lc/') === 0) stripped = 'loco/' + stripped.slice(3);
+  let useCf = false;
+  let rw = path;
+  const map = [
+    ['nmx/', '_nmx'], ['adx/', '_adx'], ['tvv/', '_tvv'], ['ttd/', '_ttd'],
+    ['am/', '_hlv'], ['tw/', '_hlv'], ['mx/', '_mux'], ['bg/', '_bg'],
+    ['kc/', '_kc'], ['loco/', '_loco'], ['sc/', '_sc'],
+  ];
+  let matched = false;
+  for (let i = 0; i < map.length; i++) {
+    if (stripped.indexOf(map[i][0]) === 0) {
+      rw = 'kooora/' + stripped.slice(map[i][0].length) + map[i][1];
+      matched = true;
+      break;
+    }
+  }
+  if (!matched && stripped.indexOf('cf/') === 0) {
+    useCf = true;
+    rw = 'kooora/' + stripped.slice(3);
+  }
+  rw = rw.replace(/^\/+/, '').replace(/\.m3u8$/i, '');
+  if (rw.indexOf('snrt/') === 0) {
+    return activeDomains.map(function (d) { return d + rw; });
+  }
+  const tp = rw.indexOf('kooora/') === 0 ? rw : 'kooora/' + rw;
+  const token = crypto.createHash('md5').update(tp + sid + secret).digest('hex');
+  const doms = (useCf && cfDomains.length > 0) ? cfDomains.concat(activeDomains) : activeDomains;
+  return doms.map(function (d) { return d + rw + '?ts=' + ts + '&nonce=' + nonce + '&token=' + token + '&sid=' + sid; });
+}
+
+function extractMatchServers(html, referer, origin) {
+  const m0x = html.match(/var\s+_0x\s*=\s*["']([^"']+)["']/);
+  const me = html.match(/var\s+_e\s*=\s*["']([^"']+)["']/);
+  if (!m0x || !me) return [];
+  const key = (html.match(/var\s+k\s*=\s*["']([^"']+)["']/) || [])[1] || 'k9f2m7x1';
+  const cfg = JSON.parse(xorDecodeB64(m0x[1], key));
+  const secret = Buffer.from(me[1], 'base64').toString('utf8');
+  const active = (cfg.activeDomains || []).filter(Boolean).map(function (d) { return d.endsWith('/') ? d : d + '/'; });
+  if (active.length === 0) DEFAULT_MATCH_DOMAINS.forEach(function (d) { active.push(d); });
+  const cfDoms = (cfg.cfDomains || []).filter(Boolean).map(function (d) { return d.endsWith('/') ? d : d + '/'; });
+  const cfPools = cfg.cfPools || {};
+  const tabs = Array.isArray(cfg.tabs) ? cfg.tabs : [];
+  const out = [];
+  for (let i = 0; i < tabs.length; i++) {
+    const t = tabs[i];
+    if (!t) continue;
+    const name = String(t.name || ('Server ' + (i + 1))).replace(/\[flag:[^\]]+\]/g, '').trim() || ('Server ' + (i + 1));
+    const rp = String(t.mobile_path || t.path || '').trim();
+    if (!rp) continue;
+    const urls = buildMatchCandidateUrls(rp, secret, active, cfDoms, cfPools);
+    if (urls.length === 0) continue;
+    out.push({
+      name: name,
+      streamUrl: urls[0],
+      fallbackUrls: urls.slice(1),
+      referer: referer,
+      origin: origin,
+      isHls: urls[0].indexOf('/kooora/') !== -1 || /\.m3u8/i.test(urls[0]) || !/\.mp4/i.test(urls[0]),
+    });
+  }
+  return out;
+}
+
+function resolveMatchWrapperUrl(watchUrl, html, extId) {
+  if (html.indexOf('__playerSrc') !== -1) return null;
+  const host = (html.match(/var\s+PLAYER_HOST\s*=\s*['"]([^'"]+)['"]/) || [])[1];
+  if (!host) return null;
+  const pid = (watchUrl.match(/[?&]p=([A-Za-z0-9]{1,32})/) || [])[1] || (html.match(/var\s+pid\s*=\s*['"]([^'"]+)['"]/) || [])[1] || '87351';
+  const m = extId || extractExtMatchId(watchUrl);
+  if (!m) return null;
+  const pre = (html.match(/location\.replace\(\s*['"]https?:\/\/['"]\s*\+\s*PLAYER_HOST\s*\+\s*['"]([^'"]+)['"]/) || [])[1] || '/hard/2908c7d4425d';
+  const mid = (html.match(/\+\s*pid\s*\+\s*['"]([^'"]+)['"]\s*(?:\+\s*encodeURIComponent|\))/) || [])[1] || '.html?match=';
+  return 'https://' + host + pre + pid + mid + encodeURIComponent(m);
+}
+
+function extractMatchPlayerSrc(html, extId, baseUrl) {
+  const cm = html.match(/__playerSrc\s*=\s*['"]([^'"]+)['"]\s*\+\s*encodeURIComponent\([^)]+\)\s*\+\s*['"]([^'"]+)['"]/);
+  if (cm && extId) return urlMod.resolve(baseUrl, cm[1] + encodeURIComponent(extId) + cm[2]);
+  const dm = html.match(/__playerSrc\s*=\s*['"](https?:\/\/[^'"]+)['"]/);
+  if (dm && dm[1]) return dm[1];
+  const re = /<iframe[^>]+src=["']([^"']+)["']/gi;
+  let m;
+  let first = null;
+  while ((m = re.exec(html)) !== null) {
+    const raw = m[1].trim();
+    if (!raw || /^(about:|javascript:|data:)/i.test(raw)) continue;
+    const abs = urlMod.resolve(baseUrl, raw);
+    const l = abs.toLowerCase();
+    if (l.indexOf('googlesyndication') !== -1 || l.indexOf('doubleclick') !== -1 || l.indexOf('facebook.com/plugins') !== -1) continue;
+    if (!first) first = abs;
+    if (l.indexOf('player') !== -1 || l.indexOf('siiir') !== -1 || l.indexOf('siretv') !== -1 || l.indexOf('embed') !== -1 || l.indexOf('?match=') !== -1 || l.indexOf('?m=') !== -1) {
+      return abs;
+    }
+  }
+  return first;
+}
+
+function originRef(u) {
+  const p = urlMod.parse(u);
+  const o = (p.protocol || 'https:') + '//' + (p.host || '');
+  return { origin: o, referer: o + '/' };
+}
+
+function resolveMatchStreamsWebOs(watchUrl, externalMatchId, matchCardId) {
+  let effective = /^https?:\/\//i.test(watchUrl) ? watchUrl : ('https://fabor-tv.to/' + watchUrl.replace(/^\/+/, ''));
+  const fetchHtml = function (u, ref) {
+    return fetchText(u, { 'User-Agent': MATCHES_UA, Accept: 'text/html,*/*', Referer: ref || MATCHES_URL }, 15000);
+  };
+  const preCheck = (matchCardId && effective.toLowerCase().indexOf('fabor-tv.to/matches/') !== -1)
+    ? fetchMatchesBoard().then(function (b) {
+        const hit = b.matches.filter(function (x) { return x.id === matchCardId; })[0];
+        if (hit && hit.watchUrl && hit.watchUrl.toLowerCase().indexOf('fabor-tv.to/matches/') === -1) effective = hit.watchUrl;
+      }).catch(function () {})
+    : Promise.resolve();
+
+  return preCheck
+    .then(function () { return fetchHtml(effective, effective.indexOf('siretv.net') !== -1 ? 'https://siretv.net/' : MATCHES_URL); })
+    .then(function (hop1) {
+      const mId = extractExtMatchId(hop1.finalUrl) || extractExtMatchId(effective) || externalMatchId || null;
+      const wu = resolveMatchWrapperUrl(hop1.finalUrl, hop1.text, mId);
+      const nextP = wu && wu !== hop1.finalUrl
+        ? fetchHtml(wu, hop1.finalUrl).then(function (h2) { return { url: h2.finalUrl, html: h2.text, mId: mId }; })
+        : Promise.resolve({ url: hop1.finalUrl, html: hop1.text, mId: mId });
+      return nextP;
+    })
+    .then(function (state) {
+      const or = originRef(state.url);
+      let servers = extractMatchServers(state.html, or.referer, or.origin);
+      if (servers.length > 0) return { servers: servers, embedUrl: null, embedReferer: null };
+      const pSrc = extractMatchPlayerSrc(state.html, state.mId, state.url);
+      if (!pSrc) {
+        const dm = state.html.match(/(https?:\/\/[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\]*)?)/i);
+        if (dm) {
+          return {
+            servers: [{ name: 'Server 1', streamUrl: dm[1], fallbackUrls: [], referer: or.referer, origin: or.origin, isHls: true }],
+            embedUrl: null,
+            embedReferer: null,
+          };
+        }
+        return { servers: [], embedUrl: null, embedReferer: null, errorMessage: 'No live stream available.' };
+      }
+      if (/siiir\.online|playerv5|playervv5/i.test(pSrc)) {
+        return { servers: [], embedUrl: pSrc, embedReferer: state.url };
+      }
+      return fetchHtml(pSrc, state.url).then(function (pp) {
+        const por = originRef(pp.finalUrl);
+        let srvs = extractMatchServers(pp.text, por.referer, por.origin);
+        if (srvs.length === 0) {
+          const dm = pp.text.match(/(https?:\/\/[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\]*)?)/i);
+          if (dm) srvs = [{ name: 'Server 1', streamUrl: dm[1], fallbackUrls: [], referer: por.referer, origin: por.origin, isHls: true }];
+        }
+        return { servers: srvs, embedUrl: pp.finalUrl, embedReferer: state.url };
+      });
+    })
+    .then(function (res) {
+      if (!res.servers || res.servers.length === 0) {
+        return { servers: [], watchUrl: effective, embedUrl: res.embedUrl, embedReferer: res.embedReferer, errorMessage: res.errorMessage || null };
+      }
+      const sid = crypto.randomBytes(10).toString('hex');
+      const proxied = res.servers.map(function (srv, idx) {
+        return Object.assign({}, srv, { playUrl: '/api/matches/proxy/' + sid + '/' + idx + '/index.m3u8' });
+      });
+      matchSessions.set(sid, { id: sid, servers: proxied, lastUsedAt: Date.now() });
+      return { sessionId: sid, servers: proxied, watchUrl: effective, embedUrl: res.embedUrl, embedReferer: res.embedReferer };
+    })
+    .catch(function (e) {
+      return { servers: [], watchUrl: effective, errorMessage: e.message || 'Unable to resolve live servers.' };
+    });
+}
+
 // Periodically expire idle sessions
 setInterval(function () {
   const now = Date.now();
@@ -1014,6 +1583,11 @@ setInterval(function () {
     if (now - s.lastRefreshedAt > SESSION_TTL_MS) {
       if (s.watchdogTimer) clearInterval(s.watchdogTimer);
       sessions.delete(id);
+    }
+  });
+  matchSessions.forEach(function (ms, id) {
+    if (now - ms.lastUsedAt > SESSION_TTL_MS) {
+      matchSessions.delete(id);
     }
   });
 }, 5 * 60 * 1000);
@@ -1027,7 +1601,7 @@ try {
     message.respond({ ok: true, port: PROXY_PORT });
   });
   service.register('health', function (message) {
-    message.respond({ ok: true, port: PROXY_PORT, activeSessions: sessions.size });
+    message.respond({ ok: true, port: PROXY_PORT, activeSessions: sessions.size + matchSessions.size });
   });
 } catch (_err) {
   // Standalone Node execution fallback (for local testing)

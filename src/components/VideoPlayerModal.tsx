@@ -59,6 +59,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   onSwitchFit,
   onClose,
 }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const hideTimerRef = useRef<number | null>(null);
@@ -74,7 +75,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const [isMuted, setIsMuted] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
-  const [controlsVisible, setControlsVisible] = useState(true);
+  const [controlsVisible, setControlsVisible] = useState(false);
   const [attemptSeq, setAttemptSeq] = useState(0);
 
   const isLive = item.mediaType === 'itv';
@@ -184,6 +185,41 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       const url = streamInfo.playUrl;
       const isHls = streamInfo.streamKind === 'hls' || /\.m3u8?(\?|$)/i.test(url);
 
+      const tryAutoplayVideo = (isLgHw: boolean) => {
+        void video
+          .play()
+          .then(() => {
+            if (!cancelled) {
+              setLoading(false);
+              setBuffering(false);
+              setIsPlaying(true);
+            }
+          })
+          .catch(() => {
+            if (cancelled) return;
+            video.muted = true;
+            setIsMuted(true);
+            void video
+              .play()
+              .then(() => {
+                if (!cancelled) {
+                  setLoading(false);
+                  setBuffering(false);
+                  setIsPlaying(true);
+                }
+              })
+              .catch(() => {
+                if (cancelled) return;
+                setLoading(false);
+                if (isLgHw && isHls && !video.canPlayType('application/vnd.apple.mpegurl')) {
+                  setError('Switch to Web Player.');
+                } else if (!isLgHw) {
+                  setError('Enable HLS mode or switch to LG Hardware.');
+                }
+              });
+          });
+      };
+
       if (activeEngine === 'lg-hardware') {
         // LG webOS Hardware Media Pipeline via native <video> + mediaOption JSON hint
         const mediaOption = encodeURIComponent(
@@ -210,26 +246,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         sourceEl.type = mimeType;
         video.appendChild(sourceEl);
         video.load();
-        void video
-          .play()
-          .then(() => {
-            if (!cancelled) {
-              setLoading(false);
-              setBuffering(false);
-              setIsPlaying(true);
-            }
-          })
-          .catch(() => {
-            if (!cancelled) {
-              setLoading(false);
-              // On desktop browsers that lack native HLS decoding, hint clearly
-              if (isHls && !video.canPlayType('application/vnd.apple.mpegurl')) {
-                setError(
-                  'LG Hardware Player uses native webOS HLS decoding on TV. Switch to Web Player for browser playback.'
-                );
-              }
-            }
-          });
+        tryAutoplayVideo(true);
         return;
       }
 
@@ -251,7 +268,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           if (cancelled) return;
           setLoading(false);
-          void video.play().catch(() => {});
+          tryAutoplayVideo(false);
         });
         hls.on(Hls.Events.ERROR, (_evt, data) => {
           if (cancelled || !data.fatal) return;
@@ -268,21 +285,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       } else {
         video.src = url;
         video.load();
-        void video
-          .play()
-          .then(() => {
-            if (!cancelled) {
-              setLoading(false);
-              setBuffering(false);
-              setIsPlaying(true);
-            }
-          })
-          .catch(() => {
-            if (!cancelled) {
-              setLoading(false);
-              setError('This stream format requires the LG Hardware Player on TV or HLS Mode enabled.');
-            }
-          });
+        tryAutoplayVideo(false);
       }
     };
 
@@ -296,21 +299,30 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     };
   }, [streamInfo, activeEngine, isLive]);
 
-  // Wake OSD on focus and handle LG webOS remote keys (Play/Pause/Seek/ChUp/ChDown/Back)
+  // Auto-fullscreen on mount; keep controls hidden until user interacts
   useEffect(() => {
-    scheduleHideControls();
-    window.setTimeout(() => focusFirstInScope('[data-player-primary="true"]'), 60);
+    const el = containerRef.current;
+    let enteredFs = false;
+    if (el && !document.fullscreenElement && typeof el.requestFullscreen === 'function') {
+      void el.requestFullscreen().then(() => {
+        enteredFs = true;
+      }).catch(() => {});
+    }
 
     const onKeyDown = (e: KeyboardEvent) => {
-      scheduleHideControls();
+      const video = videoRef.current;
+      if (video && video.muted && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        video.muted = false;
+        setIsMuted(false);
+      }
       if (isBackEvent(e)) {
         e.preventDefault();
         e.stopPropagation();
         onClose();
         return;
       }
+      scheduleHideControls();
       if (e.keyCode === WEBOS_KEYCODES.PLAY || e.keyCode === WEBOS_KEYCODES.PAUSE || e.key === ' ') {
-        const video = videoRef.current;
         if (!video) return;
         if (video.paused) {
           void video.play().catch(() => {});
@@ -323,12 +335,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         onClose();
         return;
       }
-      if (e.keyCode === WEBOS_KEYCODES.REWIND && !isLive && videoRef.current) {
-        videoRef.current.currentTime = Math.max(0, videoRef.current.currentTime - 10);
+      if (e.keyCode === WEBOS_KEYCODES.REWIND && !isLive && video) {
+        video.currentTime = Math.max(0, video.currentTime - 10);
         return;
       }
-      if (e.keyCode === WEBOS_KEYCODES.FAST_FORWARD && !isLive && videoRef.current) {
-        videoRef.current.currentTime = Math.min(duration || 999999, videoRef.current.currentTime + 10);
+      if (e.keyCode === WEBOS_KEYCODES.FAST_FORWARD && !isLive && video) {
+        video.currentTime = Math.min(duration || 999999, video.currentTime + 10);
         return;
       }
       if ((e.keyCode === WEBOS_KEYCODES.CH_UP || e.key === 'PageUp') && canSwitchPrev) {
@@ -344,8 +356,17 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     return () => {
       window.removeEventListener('keydown', onKeyDown, true);
       if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+      if (enteredFs && document.fullscreenElement && typeof document.exitFullscreen === 'function') {
+        void document.exitFullscreen().catch(() => {});
+      }
     };
   }, [scheduleHideControls, onClose, isLive, duration, canSwitchPrev, canSwitchNext, playlist, currentIdx, onSwitchItem]);
+
+  useEffect(() => {
+    if (controlsVisible) {
+      window.setTimeout(() => focusFirstInScope('[data-player-primary="true"]'), 40);
+    }
+  }, [controlsVisible]);
 
   const togglePlay = () => {
     const video = videoRef.current;
@@ -403,9 +424,18 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   return (
     <div
+      ref={containerRef}
       data-focus-scope="modal"
       className="fixed inset-0 z-50 h-screen w-screen overflow-hidden bg-black text-[#F4F1EA]"
       onMouseMove={scheduleHideControls}
+      onClick={() => {
+        const v = videoRef.current;
+        if (v && v.muted) {
+          v.muted = false;
+          setIsMuted(false);
+        }
+        scheduleHideControls();
+      }}
     >
       <video
         ref={videoRef}
@@ -416,7 +446,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           setIsPlaying(true);
           setBuffering(false);
           setLoading(false);
-          scheduleHideControls();
         }}
         onPause={() => setIsPlaying(false)}
         onWaiting={() => setBuffering(true)}

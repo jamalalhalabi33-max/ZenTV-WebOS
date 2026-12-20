@@ -45,12 +45,14 @@ import {
 } from './lib/storage';
 import { useLongPress } from './hooks/useLongPress';
 import { AddPortalModal } from './components/AddPortalModal';
+import { MatchesIcon } from './components/MatchesIcon';
+import { MatchesView } from './components/MatchesView';
 import { MediaImage } from './components/MediaImage';
 import { PortalBrowserView } from './components/PortalBrowserView';
 import { SettingsView } from './components/SettingsView';
 import { VideoPlayerModal } from './components/VideoPlayerModal';
 
-type NavTab = 'home' | 'favorites' | 'settings';
+type NavTab = 'home' | 'matches' | 'favorites' | 'settings';
 
 interface FavItemCardProps {
   fav: StalkerFavorite;
@@ -156,6 +158,7 @@ export default function App() {
     item: StalkerMediaItem;
     playlist: StalkerMediaItem[];
   } | null>(null);
+  const [matchModalOpen, setMatchModalOpen] = useState(false);
 
   // Toast notification for long-press favorites
   const [toast, setToast] = useState<string | null>(null);
@@ -320,7 +323,7 @@ export default function App() {
   // Global LG webOS TV D-pad & Back button controller
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (playback) return;
+      if (playback || matchModalOpen) return;
 
       const target = e.target as HTMLElement | null;
       const isTextInput =
@@ -375,7 +378,7 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('pointerover', onPointerOver);
     };
-  }, [playback, portalModalOpen, activePortal, activeTab]);
+  }, [playback, matchModalOpen, portalModalOpen, activePortal, activeTab]);
 
   // Rank portals, favorites, and favorite categories with ZenTV SearchMatcher
   const filteredPortals = useMemo(
@@ -393,8 +396,13 @@ export default function App() {
     [favoriteCategories, searchQuery]
   );
 
-  const navItems: Array<{ id: NavTab; label: string; icon: typeof Home }> = [
+  const navItems: Array<{
+    id: NavTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
+  }> = [
     { id: 'home', label: 'Home', icon: Home },
+    { id: 'matches', label: 'Matches', icon: MatchesIcon },
     { id: 'favorites', label: 'Favorites', icon: Heart },
     { id: 'settings', label: 'Settings', icon: Settings },
   ];
@@ -483,6 +491,15 @@ export default function App() {
               setActiveSection(null);
               waitAndFocus({ focusKey: prevPortal, selector: 'main [data-focus-default="true"]' });
             }}
+          />
+        ) : activeTab === 'matches' ? (
+          <MatchesView
+            searchQuery={searchQuery}
+            settings={settings}
+            onSwitchEngine={handleSwitchEngine}
+            onSwitchFit={handleSwitchFit}
+            onNotify={showToast}
+            onModalActiveChange={setMatchModalOpen}
           />
         ) : activeTab === 'settings' ? (
           <SettingsView settings={settings} onChange={handleSettingsChange} />

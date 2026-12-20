@@ -1,6 +1,8 @@
 import type {
   AppSettings,
+  MatchStreamResult,
   ResolvedStreamInfo,
+  SportMatch,
   StalkerCategory,
   StalkerMediaType,
   StalkerPageResult,
@@ -64,6 +66,19 @@ async function apiPost<T>(path: string, body: Record<string, unknown>): Promise<
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    throw new Error(String(data.error || `Request failed (${res.status})`));
+  }
+  return data as T;
+}
+
+async function apiGet<T>(path: string): Promise<T> {
+  if (isWebOsRuntime()) {
+    await ensureWebOsProxyService();
+  }
+  const base = getApiBase();
+  const res = await fetch(`${base}${path}`, { method: 'GET', cache: 'no-store' });
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
     throw new Error(String(data.error || `Request failed (${res.status})`));
@@ -145,4 +160,65 @@ export function getProxiedImageUrl(
   const base = getApiBase();
   const mac = encodeURIComponent(portal?.macAddress || '00:1A:79:00:00:00');
   return `${base}/api/stalker/image?url=${encodeURIComponent(rawUrl)}&mac=${mac}`;
+}
+
+export async function fetchMatches(): Promise<{ matches: SportMatch[]; fetchedAt: number }> {
+  return apiGet('/api/matches');
+}
+
+export async function resolveMatchStreams(params: {
+  watchUrl: string;
+  externalMatchId?: string;
+  matchCardId?: string;
+}): Promise<MatchStreamResult> {
+  const result = await apiPost<MatchStreamResult>('/api/matches/resolve', params);
+  const base = getApiBase();
+  if (base && result.servers.length > 0) {
+    return {
+      ...result,
+      servers: result.servers.map((srv) => ({
+        ...srv,
+        playUrl:
+          srv.playUrl && srv.playUrl.startsWith('/') ? `${base}${srv.playUrl}` : srv.playUrl,
+      })),
+    };
+  }
+  return result;
+}
+
+export async function destroyMatchSession(sessionId: string | undefined): Promise<void> {
+  if (!sessionId) return;
+  try {
+    const base = getApiBase();
+    await fetch(`${base}/api/matches/session/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+    });
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
+export function getMatchLogoUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  if (rawUrl.startsWith('data:') || rawUrl.startsWith('./') || rawUrl.startsWith('/brand/')) {
+    return rawUrl;
+  }
+  const base = getApiBase();
+  return `${base}/api/matches/image?url=${encodeURIComponent(rawUrl)}`;
+}
+
+export function getSanitizedMatchEmbedUrl(
+  embedUrl: string | null | undefined,
+  embedReferer?: string | null
+): string | null {
+  if (!embedUrl) return null;
+  try {
+    const parsed = new URL(embedUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  } catch {
+    return null;
+  }
+  const base = getApiBase();
+  const refParam = embedReferer ? `&ref=${encodeURIComponent(embedReferer)}` : '';
+  return `${base}/api/matches/embed?url=${encodeURIComponent(embedUrl)}${refParam}`;
 }

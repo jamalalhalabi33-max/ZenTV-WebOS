@@ -165,3 +165,43 @@ export interface ResolvedStreamInfo {
   headers?: Record<string, string>;
   portalToken?: string;
 }
+
+export type MatchStatus = 'live' | 'not_started' | 'coming_soon' | 'finished';
+
+export interface SportMatch {
+  id: string;
+  externalMatchId: string;
+  homeName: string;
+  awayName: string;
+  homeLogo: string;
+  awayLogo: string;
+  homeScore?: string | null;
+  awayScore?: string | null;
+  rawTimeText: string;
+  startEpochMs: number;
+  localTimeText: string;
+  status: MatchStatus;
+  watchUrl: string;
+  channelLabel?: string;
+  leagueName?: string;
+}
+
+export interface MatchServer {
+  name: string;
+  streamUrl: string;
+  playUrl?: string;
+  fallbackUrls: string[];
+  referer: string;
+  origin: string;
+  isHls: boolean;
+}
+
+export interface MatchStreamResult {
+  sessionId?: string;
+  servers: MatchServer[];
+  watchUrl: string;
+  embedUrl?: string | null;
+  embedReferer?: string | null;
+  errorMessage?: string | null;
+}
+
