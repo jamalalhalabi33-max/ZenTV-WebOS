@@ -1012,7 +1012,7 @@ function startProxyServer(onReady) {
             else { res.destroy(); }
           });
           res.on('close', function () {
-            if (!res.writableEnded) out.res.destroy();
+            if (!(res.writableEnded || res.finished)) out.res.destroy();
           });
           out.res.pipe(res);
         })
@@ -1162,7 +1162,7 @@ function startProxyServer(onReady) {
           if (!res.headersSent) { res.writeHead(502); res.end(); }
           else { res.destroy(); }
         });
-        res.on('close', function () { if (!res.writableEnded) out.res.destroy(); });
+        res.on('close', function () { if (!(res.writableEnded || res.finished)) out.res.destroy(); });
         out.res.pipe(res);
       }).catch(function (e) { if (!res.headersSent) { res.writeHead(502); res.end(e.message); } });
     }
@@ -1185,7 +1185,7 @@ function startProxyServer(onReady) {
           'Cache-Control': 'public, max-age=86400',
         });
         out.res.on('error', function () { res.destroy(); });
-        res.on('close', function () { if (!res.writableEnded) out.res.destroy(); });
+        res.on('close', function () { if (!(res.writableEnded || res.finished)) out.res.destroy(); });
         out.res.pipe(res);
       }).catch(function () { if (!res.headersSent) { res.writeHead(404); res.end(); } });
     }

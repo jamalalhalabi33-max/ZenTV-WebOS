@@ -22,6 +22,7 @@ import type {
 } from '../types';
 import { destroyProxySession, resolveStream } from '../lib/api';
 import { focusFirstInScope, isBackEvent, WEBOS_KEYCODES } from '../lib/dpad';
+import { isWebOsRuntime } from '../lib/storage';
 
 interface VideoPlayerModalProps {
   portal: StalkerPortal;
@@ -179,9 +180,16 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       const upstreamLower = (streamInfo.upstreamUrl || url).split('?')[0].toLowerCase();
       const isHls = streamInfo.streamKind === 'hls' || /\.m3u8?(\?|$)/i.test(url);
 
+      const safePlay = (): Promise<void> => {
+        try {
+          return Promise.resolve(video.play());
+        } catch (err) {
+          return Promise.reject(err);
+        }
+      };
+
       const tryAutoplayVideo = (isLgHw: boolean) => {
-        void video
-          .play()
+        void safePlay()
           .then(() => {
             if (!cancelled) {
               setLoading(false);
@@ -193,8 +201,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             if (cancelled) return;
             video.muted = true;
             setIsMuted(true);
-            void video
-              .play()
+            void safePlay()
               .then(() => {
                 if (!cancelled) {
                   setLoading(false);
@@ -284,7 +291,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       // Web Player mode (hls.js for HLS, direct HTML5 video for MP4/MKV/TS)
       if (isHls && Hls.isSupported()) {
         const hls = new Hls({
-          enableWorker: true,
+          enableWorker: !isWebOsRuntime(),
           lowLatencyMode: isLive,
           backBufferLength: isLive ? 30 : 90,
           maxBufferLength: isLive ? 18 : 45,

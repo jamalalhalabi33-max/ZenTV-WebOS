@@ -20,6 +20,7 @@ import type {
 } from '../types';
 import { destroyMatchSession } from '../lib/api';
 import { focusFirstInScope, isBackEvent, WEBOS_KEYCODES } from '../lib/dpad';
+import { isWebOsRuntime } from '../lib/storage';
 
 interface MatchPlayerModalProps {
   match: SportMatch;
@@ -134,9 +135,16 @@ export const MatchPlayerModal: React.FC<MatchPlayerModalProps> = ({
       }
     };
 
+      const safePlay = (): Promise<void> => {
+        try {
+          return Promise.resolve(video.play());
+        } catch (err) {
+          return Promise.reject(err);
+        }
+      };
+
       const tryAutoplayVideo = () => {
-        void video
-          .play()
+        void safePlay()
           .then(() => {
             if (!cancelled) {
               setLoading(false);
@@ -148,8 +156,7 @@ export const MatchPlayerModal: React.FC<MatchPlayerModalProps> = ({
             if (cancelled) return;
             video.muted = true;
             setIsMuted(true);
-            void video
-              .play()
+            void safePlay()
               .then(() => {
                 if (!cancelled) {
                   setLoading(false);
@@ -191,7 +198,7 @@ export const MatchPlayerModal: React.FC<MatchPlayerModalProps> = ({
 
     if (Hls.isSupported()) {
       const hls = new Hls({
-        enableWorker: true,
+        enableWorker: !isWebOsRuntime(),
         lowLatencyMode: true,
         backBufferLength: 30,
         maxBufferLength: 18,

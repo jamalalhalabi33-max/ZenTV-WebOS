@@ -94,8 +94,7 @@ body,
   will-change: transform;
 }
 
-[data-focusable="true"][data-focused="true"],
-[data-focusable="true"]:focus-visible {
+[data-focusable="true"][data-focused="true"] {
   border-color: #ECC856 !important;
   background-color: #282520;
   box-shadow: 0 0 0 2px #ECC856, 0 10px 28px rgba(0, 0, 0, 0.55), 0 0 22px rgba(212, 175, 55, 0.24);
@@ -103,35 +102,30 @@ body,
   z-index: 20;
 }
 
-[data-focusable="true"][data-card-variant="gold"][data-focused="true"],
-[data-focusable="true"][data-card-variant="gold"]:focus-visible {
+[data-focusable="true"][data-card-variant="gold"][data-focused="true"] {
   border-color: #FFE074 !important;
   background-color: #3A3219 !important;
   box-shadow: 0 0 0 2.5px #FFE074, 0 12px 30px rgba(0, 0, 0, 0.6), 0 0 26px rgba(255, 224, 116, 0.28);
 }
 
-[data-focusable="true"][data-card-variant="live"][data-focused="true"],
-[data-focusable="true"][data-card-variant="live"]:focus-visible {
+[data-focusable="true"][data-card-variant="live"][data-focused="true"] {
   border-color: #FF6675 !important;
   background-color: #661E2B !important;
   box-shadow: 0 0 0 2.5px #FF6675, 0 12px 30px rgba(0, 0, 0, 0.6), 0 0 24px rgba(229, 72, 86, 0.35);
 }
 
-[data-focusable="true"][data-card-variant="ended"][data-focused="true"],
-[data-focusable="true"][data-card-variant="ended"]:focus-visible {
+[data-focusable="true"][data-card-variant="ended"][data-focused="true"] {
   border-color: #4A4A52 !important;
   background-color: #212126 !important;
   box-shadow: 0 0 0 1.5px #4A4A52, 0 8px 20px rgba(0, 0, 0, 0.5);
 }
 
-[data-focusable="true"][data-focused="true"][data-focus-scale="subtle"],
-[data-focusable="true"]:focus-visible[data-focus-scale="subtle"] {
+[data-focusable="true"][data-focused="true"][data-focus-scale="subtle"] {
   transform: scale(1.012);
   box-shadow: 0 0 0 2px #ECC856, 0 8px 22px rgba(0, 0, 0, 0.48);
 }
 
-[data-focusable="true"][data-focused="true"][data-focus-scale="none"],
-[data-focusable="true"]:focus-visible[data-focus-scale="none"] {
+[data-focusable="true"][data-focused="true"][data-focus-scale="none"] {
   transform: none;
   box-shadow: 0 0 0 1.5px #ECC856, 0 0 18px var(--zen-gold-glow);
 }

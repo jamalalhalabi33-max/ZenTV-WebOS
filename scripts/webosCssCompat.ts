@@ -129,7 +129,7 @@ const STATIC_VARS: Record<string, string> = {
     'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
 };
 
-function normalizeCssValue(raw: string): string {
+function normalizeCssValue(raw: string, assetRelPrefix = '.'): string {
   let val = raw;
 
   // 1. Convert color-mix(...) BEFORE stripping "in oklab"
@@ -196,8 +196,8 @@ function normalizeCssValue(raw: string): string {
     '-50%'
   );
 
-  // 6. Ensure font and asset URLs inside CSS use relative ./ paths for webOS file://
-  val = val.replace(/url\((["']?)\/(fonts|brand|assets)\//g, 'url($1./$2/');
+  // 6. Ensure font and brand asset URLs inside dist/assets/*.css resolve correctly for webOS file://
+  val = val.replace(/url\((["']?)(?:\.\/|\/)(fonts|brand)\//g, `url($1${assetRelPrefix}/$2/`);
 
   // 7. Replace 1lh with 1em for Chrome 68 compatibility
   val = val.replace(/\b1lh\b/g, '1em');
@@ -229,7 +229,12 @@ function downgradeSelector(rawSelector: string): string | null {
   const out: string[] = [];
 
   for (let s of parts) {
-    if (s.includes(':-moz-') || s.includes('::backdrop') || s.includes('::file-selector-button')) {
+    if (
+      s.includes(':-moz-') ||
+      s.includes('::backdrop') ||
+      s.includes('::file-selector-button') ||
+      s.includes(':focus-visible')
+    ) {
       continue;
     }
     if (s === ':host') {
@@ -401,6 +406,7 @@ function addFlexGapFallbacks(root: Root): void {
       if (!sel.startsWith('.')) continue;
 
       const gapVal = gapDecl.value;
+      gapDecl.cloneBefore({ prop: 'grid-gap', value: gapVal, important: gapDecl.important });
       const halfVal = gapVal.endsWith('rem')
         ? `${formatNum(parseFloat(gapVal) / 2)}rem`
         : `calc((${gapVal}) / 2)`;
@@ -478,13 +484,17 @@ function unwrapAtRules(root: Root): void {
   }
 }
 
-export function downgradeCssForChrome68(rawCss: string): string {
+export function downgradeCssForChrome68(
+  rawCss: string,
+  options?: { assetRelPrefix?: string }
+): string {
   const root = postcss.parse(rawCss);
+  const assetRelPrefix = options?.assetRelPrefix || '.';
 
   unwrapAtRules(root);
 
   root.walkDecls((decl) => {
-    decl.value = normalizeCssValue(decl.value);
+    decl.value = normalizeCssValue(decl.value, assetRelPrefix);
   });
 
   const nodesToInspect: ChildNode[] = [];

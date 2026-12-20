@@ -35,7 +35,8 @@ function extractAndStripViteStyleFromJs(jsCode: string): {patchedJs: string; ext
     const rawLiteral = jsCode.slice(strStart, i + 1);
     try {
       const originalCss = JSON.parse(rawLiteral) as string;
-      extractedCss += (extractedCss ? '\n' : '') + downgradeCssForChrome68(originalCss);
+      extractedCss +=
+        (extractedCss ? '\n' : '') + downgradeCssForChrome68(originalCss, {assetRelPrefix: '..'});
       // Keep CSS delivered via external <link rel="stylesheet"> in dist/index.html for instant paint on webOS
       out += jsCode.slice(cursor, strStart) + '""';
     } catch {
@@ -87,7 +88,7 @@ export default defineConfig(() => {
               if (!fs.statSync(fullPath).isFile()) continue;
               if (entry.endsWith('.css')) {
                 const rawCss = fs.readFileSync(fullPath, 'utf8');
-                fs.writeFileSync(fullPath, downgradeCssForChrome68(rawCss), 'utf8');
+                fs.writeFileSync(fullPath, downgradeCssForChrome68(rawCss, {assetRelPrefix: '..'}), 'utf8');
               } else if (entry.endsWith('.js')) {
                 const rawJs = fs.readFileSync(fullPath, 'utf8');
                 const {patchedJs, extractedCss} = extractAndStripViteStyleFromJs(rawJs);
