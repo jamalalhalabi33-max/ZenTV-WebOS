@@ -5,10 +5,11 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {downgradeCssForChrome68} from './scripts/webosCssCompat';
 
-function patchViteStyleInJs(jsCode: string): string {
+function extractAndStripViteStyleFromJs(jsCode: string): {patchedJs: string; extractedCss: string} {
   const markerRe = /__vite_style__\.textContent\s*=\s*"/g;
   let cursor = 0;
   let out = '';
+  let extractedCss = '';
 
   while (true) {
     markerRe.lastIndex = cursor;
@@ -32,20 +33,19 @@ function patchViteStyleInJs(jsCode: string): string {
     }
 
     const rawLiteral = jsCode.slice(strStart, i + 1);
-    let patchedLiteral = rawLiteral;
     try {
       const originalCss = JSON.parse(rawLiteral) as string;
-      const compatCss = downgradeCssForChrome68(originalCss);
-      patchedLiteral = JSON.stringify(compatCss);
+      extractedCss += (extractedCss ? '\n' : '') + downgradeCssForChrome68(originalCss);
+      // Keep CSS delivered via external <link rel="stylesheet"> in dist/index.html for instant paint on webOS
+      out += jsCode.slice(cursor, strStart) + '""';
     } catch {
-      patchedLiteral = rawLiteral;
+      out += jsCode.slice(cursor, strStart) + rawLiteral;
     }
 
-    out += jsCode.slice(cursor, strStart) + patchedLiteral;
     cursor = i + 1;
   }
 
-  return out;
+  return {patchedJs: out, extractedCss};
 }
 
 export default defineConfig(() => {
@@ -64,7 +64,7 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
-      // Converts Tailwind v4 CSS to Chromium 68+ (LG webOS 5.x) compatible CSS & rewrites index.html for file://
+      // Converts Tailwind v4 CSS to Chromium 68+ (LG webOS 5.x) compatible CSS & emits static <link rel="stylesheet"> for file://
       {
         name: 'webos-file-protocol-bundle',
         apply: 'build' as const,
@@ -79,6 +79,7 @@ export default defineConfig(() => {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
 
+          let collectedCss = '';
           const assetsDir = path.join(distDir, 'assets');
           if (fs.existsSync(assetsDir)) {
             for (const entry of fs.readdirSync(assetsDir)) {
@@ -89,24 +90,34 @@ export default defineConfig(() => {
                 fs.writeFileSync(fullPath, downgradeCssForChrome68(rawCss), 'utf8');
               } else if (entry.endsWith('.js')) {
                 const rawJs = fs.readFileSync(fullPath, 'utf8');
-                const patchedJs = patchViteStyleInJs(rawJs);
-                if (patchedJs !== rawJs) {
+                const {patchedJs, extractedCss} = extractAndStripViteStyleFromJs(rawJs);
+                if (extractedCss) {
+                  collectedCss += (collectedCss ? '\n' : '') + extractedCss;
                   fs.writeFileSync(fullPath, patchedJs, 'utf8');
                 }
               }
+            }
+            if (collectedCss) {
+              fs.writeFileSync(path.join(assetsDir, 'zentv-webos.css'), collectedCss, 'utf8');
             }
           }
 
           const distHtml = path.join(distDir, 'index.html');
           if (fs.existsSync(distHtml)) {
             let html = fs.readFileSync(distHtml, 'utf8');
+            if (collectedCss && !html.includes('zentv-webos.css')) {
+              html = html.replace(
+                '</head>',
+                '    <link rel="stylesheet" href="./assets/zentv-webos.css" />\n  </head>'
+              );
+            }
             const scriptMatch = html.match(/<script\b[^>]*\bsrc="([^"]+)"[^>]*><\/script>/i);
             if (scriptMatch) {
               const srcAttr = scriptMatch[1];
               html = html.replace(scriptMatch[0], '');
               html = html.replace(
                 /<div id="root"><\/div>/i,
-                `<div id="root"></div>\n    <script src="${srcAttr}"></script>`
+                `<div id="root"></div>\n    <script defer src="${srcAttr}"></script>`
               );
             }
             html = html.replace(/\s+crossorigin(?:="[^"]*")?/gi, '');

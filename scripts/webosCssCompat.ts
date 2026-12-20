@@ -9,6 +9,10 @@ function formatAlpha(a: number): string {
   return String(Number(clamped.toFixed(4)));
 }
 
+function formatNum(n: number): string {
+  return String(Number(n.toFixed(4)));
+}
+
 function oklabToSrgb(L: number, a: number, b: number): [number, number, number] {
   const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
   const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
@@ -80,6 +84,51 @@ function splitTopLevelWhitespace(val: string): string[] {
   return out;
 }
 
+const STATIC_VARS: Record<string, string> = {
+  '--spacing': '0.25rem',
+  '--color-black': '#000',
+  '--color-white': '#fff',
+  '--container-md': '28rem',
+  '--container-lg': '32rem',
+  '--container-xl': '36rem',
+  '--container-3xl': '48rem',
+  '--container-5xl': '64rem',
+  '--text-xs': '0.75rem',
+  '--text-xs--line-height': '1.3333',
+  '--text-sm': '0.875rem',
+  '--text-sm--line-height': '1.4286',
+  '--text-base': '1rem',
+  '--text-base--line-height': '1.5',
+  '--text-lg': '1.125rem',
+  '--text-lg--line-height': '1.5556',
+  '--text-xl': '1.25rem',
+  '--text-xl--line-height': '1.4',
+  '--text-2xl': '1.5rem',
+  '--text-2xl--line-height': '1.3333',
+  '--text-3xl': '1.875rem',
+  '--text-3xl--line-height': '1.2',
+  '--font-weight-normal': '400',
+  '--font-weight-medium': '500',
+  '--font-weight-semibold': '600',
+  '--font-weight-bold': '700',
+  '--tracking-tight': '-0.025em',
+  '--tracking-wide': '0.025em',
+  '--tracking-wider': '0.05em',
+  '--leading-snug': '1.375',
+  '--leading-relaxed': '1.625',
+  '--radius-lg': '0.5rem',
+  '--radius-xl': '0.75rem',
+  '--radius-2xl': '1rem',
+  '--animate-spin': 'spin 1s linear infinite',
+  '--blur-sm': '8px',
+  '--default-transition-duration': '0.15s',
+  '--default-transition-timing-function': 'cubic-bezier(0.4, 0, 0.2, 1)',
+  '--font-sans':
+    '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
+  '--font-mono':
+    'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
+};
+
 function normalizeCssValue(raw: string): string {
   let val = raw;
 
@@ -130,10 +179,27 @@ function normalizeCssValue(raw: string): string {
     return `rgba(${r}, ${g}, ${b}, ${formatAlpha(a)})`;
   });
 
-  // 5. Ensure font and asset URLs inside CSS use relative ./ paths for webOS file://
+  // 5. Resolve known Tailwind theme CSS variables & spacing calcs statically so Chromium 68/53 never skips them
+  for (const [k, v] of Object.entries(STATIC_VARS)) {
+    val = val.split(`var(${k})`).join(v);
+  }
+  val = val.replace(
+    /calc\(\s*0\.25rem\s*\*\s*([0-9.]+)\s*\)/g,
+    (_m, factor: string) => `${formatNum(0.25 * Number(factor))}rem`
+  );
+  val = val.replace(
+    /calc\(\s*\(([0-9.]+rem)\)\s*\/\s*2\s*\)/g,
+    (_m, remVal: string) => `${formatNum(parseFloat(remVal) / 2)}rem`
+  );
+  val = val.replace(
+    /calc\(\s*calc\(\s*1\s*\/\s*2\s*\*\s*100%\s*\)\s*\*\s*-1\s*\)/g,
+    '-50%'
+  );
+
+  // 6. Ensure font and asset URLs inside CSS use relative ./ paths for webOS file://
   val = val.replace(/url\((["']?)\/(fonts|brand|assets)\//g, 'url($1./$2/');
 
-  // 6. Replace 1lh with 1em for Chrome 68 compatibility
+  // 7. Replace 1lh with 1em for Chrome 68 compatibility
   val = val.replace(/\b1lh\b/g, '1em');
 
   return val;
@@ -164,6 +230,9 @@ function downgradeSelector(rawSelector: string): string | null {
 
   for (let s of parts) {
     if (s.includes(':-moz-') || s.includes('::backdrop') || s.includes('::file-selector-button')) {
+      continue;
+    }
+    if (s === ':host') {
       continue;
     }
 
@@ -304,6 +373,16 @@ function expandLogicalDeclarations(rule: Rule): void {
       replaceWith([
         ['transform', 'translate3d(var(--tw-translate-x, 0), var(--tw-translate-y, 0), 0)'],
       ]);
+    } else if (prop === 'border-style' && val.trim() === 'var(--tw-border-style)') {
+      node.value = 'solid';
+    } else if (prop === 'border-top-style' && val.trim() === 'var(--tw-border-style)') {
+      node.value = 'solid';
+    } else if (prop === 'border-right-style' && val.trim() === 'var(--tw-border-style)') {
+      node.value = 'solid';
+    } else if (prop === 'border-bottom-style' && val.trim() === 'var(--tw-border-style)') {
+      node.value = 'solid';
+    } else if (prop === 'border-left-style' && val.trim() === 'var(--tw-border-style)') {
+      node.value = 'solid';
     }
   }
 }
@@ -322,6 +401,10 @@ function addFlexGapFallbacks(root: Root): void {
       if (!sel.startsWith('.')) continue;
 
       const gapVal = gapDecl.value;
+      const halfVal = gapVal.endsWith('rem')
+        ? `${formatNum(parseFloat(gapVal) / 2)}rem`
+        : `calc((${gapVal}) / 2)`;
+
       const rowFallback = postcss.rule({
         selector: `${sel}.flex:not(.flex-col) > :not([hidden]) ~ :not([hidden]), ${sel}.inline-flex:not(.flex-col) > :not([hidden]) ~ :not([hidden])`,
       });
@@ -335,8 +418,8 @@ function addFlexGapFallbacks(root: Root): void {
       const wrapFallback = postcss.rule({
         selector: `${sel}.flex.flex-wrap > :not([hidden])`,
       });
-      wrapFallback.append({ prop: 'margin-top', value: `calc((${gapVal}) / 2)` });
-      wrapFallback.append({ prop: 'margin-bottom', value: `calc((${gapVal}) / 2)` });
+      wrapFallback.append({ prop: 'margin-top', value: halfVal });
+      wrapFallback.append({ prop: 'margin-bottom', value: halfVal });
 
       rule.after(wrapFallback);
       rule.after(colFallback);
@@ -404,8 +487,6 @@ export function downgradeCssForChrome68(rawCss: string): string {
     decl.value = normalizeCssValue(decl.value);
   });
 
-  // Remove redundant ::placeholder duplicate rule that previously lived inside @supports(color-mix)
-  // if it only had "color: currentColor" while the base already sets opacity: 1
   const nodesToInspect: ChildNode[] = [];
   root.walkRules((rule) => {
     nodesToInspect.push(rule);
@@ -432,6 +513,18 @@ export function downgradeCssForChrome68(rawCss: string): string {
       rule.prepend({ prop: 'backdrop-filter', value: 'blur(4px)' });
     } else if (rule.selector === '.tabular-nums') {
       rule.prepend({ prop: 'font-variant-numeric', value: 'tabular-nums' });
+    } else if (rule.selector === '.shadow-2xl') {
+      rule.prepend({ prop: 'box-shadow', value: '0 25px 50px -12px rgba(0, 0, 0, 0.25)' });
+    } else if (rule.selector === '.shadow-xl') {
+      rule.prepend({
+        prop: 'box-shadow',
+        value: '0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 8px 10px -6px rgba(0, 0, 0, 0.1)',
+      });
+    } else if (rule.selector === '.shadow-lg') {
+      rule.prepend({
+        prop: 'box-shadow',
+        value: '0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -4px rgba(0, 0, 0, 0.1)',
+      });
     }
   });
 
