@@ -56,7 +56,7 @@ export function normalizeTeamName(raw: string): string {
     else out += ch;
   }
   return out
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/[^a-z0-9\u00c0-\u024f\u0400-\u04ff\u0621-\u064a\u0660-\u0669\u0671-\u06d5\u06f0-\u06f9\s]/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .replace(CLUB_PREFIX_RE, '')

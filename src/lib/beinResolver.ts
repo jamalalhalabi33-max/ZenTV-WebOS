@@ -6,7 +6,7 @@ const NOISE_TOKEN_RE =
   /\b(?:4k|8k|uhd|fhd|hd|sd|hevc|h264|h265|x264|x265|60fps|50fps|30fps|1080p|720p|2160p|raw|low)\b/gi;
 const BEIN_ANCHORED_NUM_RE =
   /(?:bein|بي\s*ان|بين|sports?|سبورت)\s*(?:sports?|سبورت)?\s*[-–:|#]*\s*([1-9][0-9]?)(?!\d)/i;
-const EXPLICIT_NUM_RE = /(?<!\d)([1-9][0-9]?)(?!\d)/g;
+const EXPLICIT_NUM_RE = /(?:^|[^\d])([1-9][0-9]?)(?!\d)/g;
 const EXCLUDED_LANG_WORD_RE = /\b(?:en|fr|tr)\b/i;
 
 const CATEGORY_CACHE_TTL_MS = 10 * 60_000;
@@ -57,8 +57,10 @@ export function extractExplicitChannelNumber(rawName: string): number | null {
   }
 
   const nums: number[] = [];
-  for (const m of cleaned.matchAll(EXPLICIT_NUM_RE)) {
-    const n = Number(m[1]);
+  EXPLICIT_NUM_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = EXPLICIT_NUM_RE.exec(cleaned)) !== null) {
+    const n = Number(match[1]);
     if (n >= 1 && n <= 25) nums.push(n);
   }
   return nums.length > 0 ? nums[nums.length - 1] : null;

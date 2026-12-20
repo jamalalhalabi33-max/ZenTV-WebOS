@@ -1,20 +1,18 @@
 /**
  * 1:1 TypeScript port of ZenTV's SearchMatcher.kt
- *
- * Guarantees:
- * - Case-insensitive across Latin, Turkish (I/ı, İ/i, ş, ç, ğ, ü, ö), Arabic diacritics
- *   and letter forms (أ/إ/آ/ٱ -> ا, ى/ی -> ي, ة/ھ/ۀ -> ه, ؤ -> و, ئ -> ي, ک -> ك),
- *   Eastern Arabic & Persian digits -> ASCII 0-9, and decomposed Unicode accents.
- * - Exact (1000), Prefix (950), Word-boundary substring (900), Literal substring (840),
- *   Space-collapsed compact match (780).
- * - Multi-token + per-token bounded Damerau-Levenshtein typo & transposition tolerance
- *   ("beni" finds "bein", "xyzw abco" finds "xyzw abcd") plus Seller's semi-global matching.
+ * Uses dual 32-bit bitmasks (lo/hi) and ES2015-safe character checks so it executes
+ * with zero BigInt or Unicode property escape requirements on all LG webOS TVs.
  */
+
+interface CharMask {
+  lo: number;
+  hi: number;
+}
 
 interface QueryToken {
   text: string;
   maxDist: number;
-  mask: bigint;
+  mask: CharMask;
   minRequiredBits: number;
 }
 
@@ -32,22 +30,51 @@ function charBit(ch: string): number {
   return 36 + (code % 28); // Arabic / other -> 36..63
 }
 
-function countBits(n: bigint): number {
-  let count = 0;
-  let v = n;
-  while (v > 0n) {
-    v &= v - 1n;
-    count++;
+function setBit(mask: CharMask, ch: string): void {
+  const bit = charBit(ch);
+  if (bit < 32) {
+    mask.lo |= 1 << bit;
+  } else {
+    mask.hi |= 1 << (bit - 32);
   }
-  return count;
 }
 
-function computeMask(text: string): bigint {
-  let mask = 0n;
+function popCount32(n: number): number {
+  let x = n >>> 0;
+  x = x - ((x >>> 1) & 0x55555555);
+  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+  return (((x + (x >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+}
+
+function countBits(mask: CharMask): number {
+  return popCount32(mask.lo) + popCount32(mask.hi);
+}
+
+function overlapBits(a: CharMask, b: CharMask): number {
+  return popCount32(a.lo & b.lo) + popCount32(a.hi & b.hi);
+}
+
+function computeMask(text: string): CharMask {
+  const mask: CharMask = { lo: 0, hi: 0 };
   for (let i = 0; i < text.length; i++) {
-    mask |= 1n << BigInt(charBit(text[i]));
+    setBit(mask, text[i]);
   }
   return mask;
+}
+
+function isUnicodeLetterOrDigit(ch: string, code: number): boolean {
+  if (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 0x00c0 && code <= 0x024f && code !== 0x00d7 && code !== 0x00f7) ||
+    (code >= 0x0621 && code <= 0x064a) ||
+    (code >= 0x0671 && code <= 0x06d5) ||
+    (code >= 0x0400 && code <= 0x04ff)
+  ) {
+    return true;
+  }
+  return ch.toLowerCase() !== ch.toUpperCase();
 }
 
 function maxAllowedEdits(len: number): number {
@@ -57,11 +84,11 @@ function maxAllowedEdits(len: number): number {
   return 3;
 }
 
-export function normalizeSearchText(raw: string): { norm: string; mask: bigint } {
-  if (!raw) return { norm: '', mask: 0n };
+export function normalizeSearchText(raw: string): { norm: string; mask: CharMask } {
+  if (!raw) return { norm: '', mask: { lo: 0, hi: 0 } };
   const nfkd = raw.normalize('NFKD');
   let out = '';
-  let mask = 0n;
+  const mask: CharMask = { lo: 0, hi: 0 };
   let lastWasSpace = true;
 
   for (let i = 0; i < nfkd.length; i++) {
@@ -82,70 +109,72 @@ export function normalizeSearchText(raw: string): { norm: string; mask: bigint }
     // Special Turkish / European Latin foldings
     if (ch === '\u0131' || ch === '\u0130') {
       out += 'i';
-      mask |= 1n << BigInt(charBit('i'));
+      setBit(mask, 'i');
       lastWasSpace = false;
     } else if (ch === '\u00df') {
       out += 'ss';
-      mask |= 1n << BigInt(charBit('s'));
+      setBit(mask, 's');
       lastWasSpace = false;
     } else if (ch === '\u00e6' || ch === '\u00c6') {
       out += 'ae';
-      mask |= (1n << BigInt(charBit('a'))) | (1n << BigInt(charBit('e')));
+      setBit(mask, 'a');
+      setBit(mask, 'e');
       lastWasSpace = false;
     } else if (ch === '\u0153' || ch === '\u0152') {
       out += 'oe';
-      mask |= (1n << BigInt(charBit('o'))) | (1n << BigInt(charBit('e')));
+      setBit(mask, 'o');
+      setBit(mask, 'e');
       lastWasSpace = false;
     } else if (ch === '\u00f8' || ch === '\u00d8') {
       out += 'o';
-      mask |= 1n << BigInt(charBit('o'));
+      setBit(mask, 'o');
       lastWasSpace = false;
     } else if (ch === '\u0142' || ch === '\u0141') {
       out += 'l';
-      mask |= 1n << BigInt(charBit('l'));
+      setBit(mask, 'l');
       lastWasSpace = false;
     } else if (ch === '\u0111' || ch === '\u0110') {
       out += 'd';
-      mask |= 1n << BigInt(charBit('d'));
+      setBit(mask, 'd');
       lastWasSpace = false;
     }
     // Arabic & Persian letter variant unification
     else if (ch === '\u0623' || ch === '\u0625' || ch === '\u0622' || ch === '\u0671') {
       out += '\u0627';
-      mask |= 1n << BigInt(charBit('\u0627'));
+      setBit(mask, '\u0627');
       lastWasSpace = false;
     } else if (ch === '\u0649' || ch === '\u06cc' || ch === '\u0626') {
       out += '\u064a';
-      mask |= 1n << BigInt(charBit('\u064a'));
+      setBit(mask, '\u064a');
       lastWasSpace = false;
     } else if (ch === '\u0629' || ch === '\u06be' || ch === '\u06c0') {
       out += '\u0647';
-      mask |= 1n << BigInt(charBit('\u0647'));
+      setBit(mask, '\u0647');
       lastWasSpace = false;
     } else if (ch === '\u0624') {
       out += '\u0648';
-      mask |= 1n << BigInt(charBit('\u0648'));
+      setBit(mask, '\u0648');
       lastWasSpace = false;
     } else if (ch === '\u06a9') {
       out += '\u0643';
-      mask |= 1n << BigInt(charBit('\u0643'));
+      setBit(mask, '\u0643');
       lastWasSpace = false;
     }
     // Eastern Arabic & Persian digits -> ASCII 0-9
     else if (code >= 0x0660 && code <= 0x0669) {
       const d = String(code - 0x0660);
       out += d;
-      mask |= 1n << BigInt(charBit(d));
+      setBit(mask, d);
       lastWasSpace = false;
     } else if (code >= 0x06f0 && code <= 0x06f9) {
       const d = String(code - 0x06f0);
       out += d;
-      mask |= 1n << BigInt(charBit(d));
+      setBit(mask, d);
       lastWasSpace = false;
-    } else if (/[\p{L}\p{N}]/u.test(ch)) {
+    } else if (isUnicodeLetterOrDigit(ch, code)) {
       const lower = ch.toLowerCase();
       out += lower;
-      mask |= 1n << BigInt(charBit(lower));
+      setBit(mask, lower);
       lastWasSpace = false;
     } else if (!lastWasSpace) {
       out += ' ';
@@ -270,7 +299,7 @@ export function scoreTarget(prepared: PreparedQuery, target: string | null | und
   }
 
   for (const qt of prepared.tokens) {
-    if (countBits(targetMask & qt.mask) < qt.minRequiredBits) {
+    if (overlapBits(targetMask, qt.mask) < qt.minRequiredBits) {
       return 0;
     }
   }
@@ -293,7 +322,7 @@ export function scoreTarget(prepared: PreparedQuery, target: string | null | und
     let bestDist = Infinity;
     for (let ti = 0; ti < targetTokens.length; ti++) {
       const tt = targetTokens[ti];
-      if (countBits(targetMasks[ti] & qt.mask) < qt.minRequiredBits) continue;
+      if (overlapBits(targetMasks[ti], qt.mask) < qt.minRequiredBits) continue;
 
       if (Math.abs(tt.length - qt.text.length) <= qt.maxDist) {
         const d = boundedDamerauLevenshtein(qt.text, tt, qt.maxDist);

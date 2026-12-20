@@ -94,10 +94,18 @@ export function setSpatialFocus(el: HTMLElement | null, scroll = true): void {
 
   el.setAttribute('data-focused', 'true');
   if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA' && el.tagName !== 'SELECT') {
-    el.focus({ preventScroll: true });
+    try {
+      el.focus({ preventScroll: true });
+    } catch {
+      el.focus();
+    }
   }
   if (scroll) {
-    el.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+    try {
+      el.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+    } catch {
+      el.scrollIntoView(false);
+    }
   }
 }
 

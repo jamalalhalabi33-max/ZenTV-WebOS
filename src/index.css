@@ -2,35 +2,35 @@
 
 @font-face {
   font-family: "Plus Jakarta Sans";
-  src: url("/fonts/plus_jakarta_sans.ttf") format("truetype");
+  src: url("./fonts/plus_jakarta_sans.ttf") format("truetype");
   font-weight: 400 700;
   font-display: swap;
 }
 
 @font-face {
   font-family: "Unbounded";
-  src: url("/fonts/unbounded.ttf") format("truetype");
+  src: url("./fonts/unbounded.ttf") format("truetype");
   font-weight: 400 700;
   font-display: swap;
 }
 
 @font-face {
   font-family: "Unbounded";
-  src: url("/fonts/unbounded_extrabold.ttf") format("truetype");
+  src: url("./fonts/unbounded_extrabold.ttf") format("truetype");
   font-weight: 800;
   font-display: swap;
 }
 
 @font-face {
   font-family: "Cairo";
-  src: url("/fonts/cairo.ttf") format("truetype");
+  src: url("./fonts/cairo.ttf") format("truetype");
   font-weight: 400 600;
   font-display: swap;
 }
 
 @font-face {
   font-family: "Cairo";
-  src: url("/fonts/cairo_bold.ttf") format("truetype");
+  src: url("./fonts/cairo_bold.ttf") format("truetype");
   font-weight: 700;
   font-display: swap;
 }
