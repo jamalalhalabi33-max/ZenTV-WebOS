@@ -239,7 +239,15 @@ export const MatchPlayerModal: React.FC<MatchPlayerModalProps> = ({
         enteredFs = true;
       }).catch(() => {});
     }
+    return () => {
+      if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+      if (enteredFs && document.fullscreenElement && typeof document.exitFullscreen === 'function') {
+        void document.exitFullscreen().catch(() => {});
+      }
+    };
+  }, []);
 
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const video = videoRef.current;
       if (video && video.muted && !e.metaKey && !e.ctrlKey && !e.altKey) {
@@ -261,20 +269,12 @@ export const MatchPlayerModal: React.FC<MatchPlayerModalProps> = ({
         if (!video) return;
         if (video.paused) void video.play().catch(() => {});
         else video.pause();
-        return;
-      }
-      if (e.keyCode === WEBOS_KEYCODES.STOP) {
-        onClose();
       }
     };
 
     window.addEventListener('keydown', onKeyDown, true);
     return () => {
       window.removeEventListener('keydown', onKeyDown, true);
-      if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
-      if (enteredFs && document.fullscreenElement && typeof document.exitFullscreen === 'function') {
-        void document.exitFullscreen().catch(() => {});
-      }
     };
   }, [scheduleHideControls, serverMenuOpen, onClose]);
 

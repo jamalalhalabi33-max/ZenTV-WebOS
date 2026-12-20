@@ -2,8 +2,6 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import {
   ArrowLeft,
-  ChevronDown,
-  ChevronUp,
   Cpu,
   Globe,
   Loader2,
@@ -332,7 +330,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     };
   }, [streamInfo, activeEngine, isLive]);
 
-  // Auto-fullscreen on mount; keep controls hidden until user interacts
+  const durationRef = useRef(0);
+  durationRef.current = duration;
+
+  // Enter fullscreen strictly once on mount; exit strictly on unmount (only when user presses Back)
   useEffect(() => {
     const el = containerRef.current;
     let enteredFs = false;
@@ -341,7 +342,15 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         enteredFs = true;
       }).catch(() => {});
     }
+    return () => {
+      if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+      if (enteredFs && document.fullscreenElement && typeof document.exitFullscreen === 'function') {
+        void document.exitFullscreen().catch(() => {});
+      }
+    };
+  }, []);
 
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const video = videoRef.current;
       if (video && video.muted && !e.metaKey && !e.ctrlKey && !e.altKey) {
@@ -364,16 +373,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         }
         return;
       }
-      if (e.keyCode === WEBOS_KEYCODES.STOP) {
-        onClose();
-        return;
-      }
       if (e.keyCode === WEBOS_KEYCODES.REWIND && !isLive && video) {
         video.currentTime = Math.max(0, video.currentTime - 10);
         return;
       }
       if (e.keyCode === WEBOS_KEYCODES.FAST_FORWARD && !isLive && video) {
-        video.currentTime = Math.min(duration || 999999, video.currentTime + 10);
+        video.currentTime = Math.min(durationRef.current || 999999, video.currentTime + 10);
         return;
       }
       if ((e.keyCode === WEBOS_KEYCODES.CH_UP || e.key === 'PageUp') && canSwitchPrev) {
@@ -388,12 +393,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     window.addEventListener('keydown', onKeyDown, true);
     return () => {
       window.removeEventListener('keydown', onKeyDown, true);
-      if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
-      if (enteredFs && document.fullscreenElement && typeof document.exitFullscreen === 'function') {
-        void document.exitFullscreen().catch(() => {});
-      }
     };
-  }, [scheduleHideControls, onClose, isLive, duration, canSwitchPrev, canSwitchNext, playlist, currentIdx, onSwitchItem]);
+  }, [scheduleHideControls, onClose, isLive, canSwitchPrev, canSwitchNext, playlist, currentIdx, onSwitchItem]);
 
   useEffect(() => {
     if (controlsVisible) {
@@ -442,7 +443,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       ref={containerRef}
       data-focus-scope="modal"
       className="fixed inset-0 z-50 h-screen w-screen overflow-hidden bg-black text-[#F4F1EA]"
-      onMouseMove={scheduleHideControls}
+      onMouseMove={isLive ? undefined : scheduleHideControls}
       onClick={() => {
         const v = videoRef.current;
         if (v && v.muted) {
@@ -532,100 +533,123 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         </div>
       )}
 
-      {/* Top Scrim & Bar */}
-      <div
-        className={`fixed inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/90 via-black/55 to-transparent px-10 pb-12 pt-8 transition-opacity duration-150 ${
-          controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
-        }`}
-      >
-        <div className="flex items-center gap-4">
+      {isLive ? (
+        /* Live TV: zero player controls — fullscreen playback + Back button only on press */
+        <div
+          className={`fixed left-8 top-8 z-20 transition-opacity duration-150 ${
+            controlsVisible ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
+          }`}
+        >
           <button
             type="button"
             data-focusable="true"
+            data-player-primary="true"
             data-focus-scale="subtle"
-            onClick={onClose}
+            onClick={(e) => {
+              e.stopPropagation();
+              onClose();
+            }}
             aria-label="Back"
-            className="flex h-12 w-12 items-center justify-center rounded-xl border border-[#2C2C2C] bg-[#191714]/85 text-[#F4F1EA]"
+            className="flex h-12 items-center gap-2 rounded-xl border border-[#2C2C2C] bg-[#191714]/85 px-4 text-sm font-semibold text-[#F4F1EA] shadow-xl backdrop-blur-sm"
           >
             <ArrowLeft className="h-5 w-5" />
+            <span>Back</span>
           </button>
-          <div>
-            <h1 className="font-display text-xl font-semibold text-[#F4F1EA]">{item.name}</h1>
-            <div className="mt-1 flex items-center gap-2 text-xs text-[#9E9B93]">
-              <span>{portal.name}</span>
-              <span aria-hidden="true">·</span>
-              <span>{isLive ? 'Live TV' : item.mediaType === 'vod' ? 'Movie' : 'Show'}</span>
+        </div>
+      ) : (
+        <>
+          {/* Movies & Shows: Top Scrim & Bar */}
+          <div
+            className={`fixed inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/90 via-black/55 to-transparent px-10 pb-12 pt-8 transition-opacity duration-150 ${
+              controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+            }`}
+          >
+            <div className="flex items-center gap-4">
+              <button
+                type="button"
+                data-focusable="true"
+                data-focus-scale="subtle"
+                onClick={onClose}
+                aria-label="Back"
+                className="flex h-12 w-12 items-center justify-center rounded-xl border border-[#2C2C2C] bg-[#191714]/85 text-[#F4F1EA]"
+              >
+                <ArrowLeft className="h-5 w-5" />
+              </button>
+              <div>
+                <h1 className="font-display text-xl font-semibold text-[#F4F1EA]">{item.name}</h1>
+                <div className="mt-1 flex items-center gap-2 text-xs text-[#9E9B93]">
+                  <span>{portal.name}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{item.mediaType === 'vod' ? 'Movie' : 'Show'}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                data-focusable="true"
+                data-focus-scale="subtle"
+                onClick={handleEngineSwap}
+                className="flex items-center gap-2 rounded-xl border border-[#2C2C2C] bg-[#191714]/85 px-4 py-2.5 text-sm font-medium text-[#F4F1EA]"
+              >
+                {activeEngine === 'lg-hardware' ? (
+                  <Cpu className="h-4 w-4 text-[#D4AF37]" />
+                ) : (
+                  <Globe className="h-4 w-4 text-[#D4AF37]" />
+                )}
+                <span>{activeEngine === 'lg-hardware' ? 'LG Hardware' : 'Web Player'}</span>
+              </button>
+              <button
+                type="button"
+                data-focusable="true"
+                data-focus-scale="subtle"
+                onClick={() => setAttemptSeq((n) => n + 1)}
+                aria-label="Reload stream"
+                className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#2C2C2C] bg-[#191714]/85 text-[#F4F1EA]"
+              >
+                <RefreshCw className="h-4 w-4" />
+              </button>
             </div>
           </div>
-        </div>
 
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            data-focusable="true"
-            data-focus-scale="subtle"
-            onClick={handleEngineSwap}
-            className="flex items-center gap-2 rounded-xl border border-[#2C2C2C] bg-[#191714]/85 px-4 py-2.5 text-sm font-medium text-[#F4F1EA]"
+          {/* Movies & Shows: Bottom Scrim & Transport Controls */}
+          <div
+            className={`fixed inset-x-0 bottom-0 bg-gradient-to-t from-black/92 via-black/60 to-transparent px-10 pb-8 pt-14 transition-opacity duration-150 ${
+              controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+            }`}
           >
-            {activeEngine === 'lg-hardware' ? (
-              <Cpu className="h-4 w-4 text-[#D4AF37]" />
-            ) : (
-              <Globe className="h-4 w-4 text-[#D4AF37]" />
+            {duration > 0 && (
+              <div className="mb-4 flex items-center gap-4">
+                <span className="w-16 text-right font-mono text-xs tabular-nums text-[#F4F1EA]">
+                  {formatTime(currentTime)}
+                </span>
+                <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-white/20">
+                  <div
+                    className="h-full bg-[#D4AF37] transition-all duration-150"
+                    style={{ width: `${progressPct}%` }}
+                  />
+                </div>
+                <span className="w-16 font-mono text-xs tabular-nums text-[#9E9B93]">
+                  {formatTime(duration)}
+                </span>
+              </div>
             )}
-            <span>{activeEngine === 'lg-hardware' ? 'LG Hardware' : 'Web Player'}</span>
-          </button>
-          <button
-            type="button"
-            data-focusable="true"
-            data-focus-scale="subtle"
-            onClick={() => setAttemptSeq((n) => n + 1)}
-            aria-label="Reload stream"
-            className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#2C2C2C] bg-[#191714]/85 text-[#F4F1EA]"
-          >
-            <RefreshCw className="h-4 w-4" />
-          </button>
-        </div>
-      </div>
 
-      {/* Bottom Scrim & Transport Controls */}
-      <div
-        className={`fixed inset-x-0 bottom-0 bg-gradient-to-t from-black/92 via-black/60 to-transparent px-10 pb-8 pt-14 transition-opacity duration-150 ${
-          controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
-        }`}
-      >
-        {!isLive && duration > 0 && (
-          <div className="mb-4 flex items-center gap-4">
-            <span className="w-16 text-right font-mono text-xs tabular-nums text-[#F4F1EA]">
-              {formatTime(currentTime)}
-            </span>
-            <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-white/20">
-              <div
-                className="h-full bg-[#D4AF37] transition-all duration-150"
-                style={{ width: `${progressPct}%` }}
-              />
-            </div>
-            <span className="w-16 font-mono text-xs tabular-nums text-[#9E9B93]">
-              {formatTime(duration)}
-            </span>
-          </div>
-        )}
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  data-focusable="true"
+                  data-player-primary="true"
+                  data-focus-scale="subtle"
+                  onClick={togglePlay}
+                  className="flex h-12 items-center gap-2 rounded-xl border border-[#D4AF37] bg-[#D4AF37] px-6 text-sm font-bold text-[#121212]"
+                >
+                  {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+                  <span>{isPlaying ? 'Pause' : 'Play'}</span>
+                </button>
 
-        <div className="flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              data-focusable="true"
-              data-player-primary="true"
-              data-focus-scale="subtle"
-              onClick={togglePlay}
-              className="flex h-12 items-center gap-2 rounded-xl border border-[#D4AF37] bg-[#D4AF37] px-6 text-sm font-bold text-[#121212]"
-            >
-              {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-              <span>{isPlaying ? 'Pause' : 'Play'}</span>
-            </button>
-
-            {!isLive && (
-              <>
                 <button
                   type="button"
                   data-focusable="true"
@@ -648,51 +672,24 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                   <span className="tabular-nums">10s</span>
                   <RotateCw className="h-4 w-4" />
                 </button>
-              </>
-            )}
+              </div>
 
-            {isLive && playlist.length > 1 && (
-              <>
+              <div className="flex items-center gap-3">
                 <button
                   type="button"
                   data-focusable="true"
                   data-focus-scale="subtle"
-                  disabled={!canSwitchPrev}
-                  onClick={() => canSwitchPrev && onSwitchItem(playlist[currentIdx - 1])}
-                  className="flex h-12 items-center gap-1.5 rounded-xl border border-[#2C2C2C] bg-[#191714]/85 px-4 text-sm font-medium text-[#F4F1EA] disabled:opacity-35"
+                  onClick={toggleMute}
+                  aria-label={isMuted ? 'Unmute' : 'Mute'}
+                  className="flex h-12 w-12 items-center justify-center rounded-xl border border-[#2C2C2C] bg-[#191714]/85 text-[#F4F1EA]"
                 >
-                  <ChevronUp className="h-4 w-4" />
-                  <span>Prev Ch</span>
+                  {isMuted ? <VolumeX className="h-5 w-5 text-[#E05353]" /> : <Volume2 className="h-5 w-5" />}
                 </button>
-                <button
-                  type="button"
-                  data-focusable="true"
-                  data-focus-scale="subtle"
-                  disabled={!canSwitchNext}
-                  onClick={() => canSwitchNext && onSwitchItem(playlist[currentIdx + 1])}
-                  className="flex h-12 items-center gap-1.5 rounded-xl border border-[#2C2C2C] bg-[#191714]/85 px-4 text-sm font-medium text-[#F4F1EA] disabled:opacity-35"
-                >
-                  <ChevronDown className="h-4 w-4" />
-                  <span>Next Ch</span>
-                </button>
-              </>
-            )}
+              </div>
+            </div>
           </div>
-
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              data-focusable="true"
-              data-focus-scale="subtle"
-              onClick={toggleMute}
-              aria-label={isMuted ? 'Unmute' : 'Mute'}
-              className="flex h-12 w-12 items-center justify-center rounded-xl border border-[#2C2C2C] bg-[#191714]/85 text-[#F4F1EA]"
-            >
-              {isMuted ? <VolumeX className="h-5 w-5 text-[#E05353]" /> : <Volume2 className="h-5 w-5" />}
-            </button>
-          </div>
-        </div>
-      </div>
+        </>
+      )}
     </div>
   );
 };

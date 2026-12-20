@@ -44,6 +44,7 @@ import {
 } from './lib/storage';
 import { useLongPress } from './hooks/useLongPress';
 import { AddPortalModal } from './components/AddPortalModal';
+import { FavoritesCategoryView } from './components/FavoritesCategoryView';
 import { MatchesIcon } from './components/MatchesIcon';
 import { MatchesView } from './components/MatchesView';
 import { MediaImage } from './components/MediaImage';
@@ -52,6 +53,7 @@ import { SettingsView } from './components/SettingsView';
 import { VideoPlayerModal } from './components/VideoPlayerModal';
 
 type NavTab = 'home' | 'matches' | 'favorites' | 'settings';
+type PlaybackOrigin = 'favorites' | 'favorites-cat' | 'matches' | 'portal';
 
 interface FavItemCardProps {
   fav: StalkerFavorite;
@@ -142,20 +144,22 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Portal browsing state
+  // Portal browsing state (strictly isolated from Favorites & Matches)
   const [activePortalId, setActivePortalId] = useState<string | null>(null);
   const [activeSection, setActiveSection] = useState<StalkerMediaType | null>(null);
-  const [pendingCat, setPendingCat] = useState<{ id: string; title: string } | null>(null);
+  const [activeFavCategoryId, setActiveFavCategoryId] = useState<string | null>(null);
 
   // Add/Edit modal state
   const [portalModalOpen, setPortalModalOpen] = useState(false);
   const [editingPortal, setEditingPortal] = useState<StalkerPortal | null>(null);
 
-  // Active playback state
+  // Active playback state with strict origin tracking so exit NEVER leaks into Stalker Portal
   const [playback, setPlayback] = useState<{
     portal: StalkerPortal;
     item: StalkerMediaItem;
     playlist: StalkerMediaItem[];
+    origin: PlaybackOrigin;
+    originFocusKey?: string;
   } | null>(null);
   const [matchModalOpen, setMatchModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
@@ -171,6 +175,10 @@ export default function App() {
   }, []);
 
   const activePortal = portals.find((p) => p.id === activePortalId) || null;
+  const activeFavCategory = favoriteCategories.find((c) => c.id === activeFavCategoryId) || null;
+  const activeFavCatPortal = activeFavCategory
+    ? portals.find((p) => p.id === activeFavCategory.portalId) || null
+    : null;
 
   // Boot webOS bundled StalkerHek proxy service & set safe initial focus (NEVER search input!)
   useEffect(() => {
@@ -213,9 +221,12 @@ export default function App() {
         setActivePortalId(null);
         setActiveSection(null);
       }
+      if (activeFavCategory?.portalId === portalId) {
+        setActiveFavCategoryId(null);
+      }
       showToast('Portal removed');
     },
-    [activePortalId, showToast]
+    [activePortalId, activeFavCategory, showToast]
   );
 
   const handleToggleFavorite = useCallback(
@@ -284,6 +295,9 @@ export default function App() {
               },
               ...prev,
             ];
+        if (exists && activeFavCategoryId === `${portal.id}_${category.mediaType}_${category.id}`) {
+          setActiveFavCategoryId(null);
+        }
         saveFavoriteCategories(next);
         showToast(
           exists ? `Removed ${category.title}` : `Saved ${category.title} to Favorites`
@@ -291,7 +305,7 @@ export default function App() {
         return next;
       });
     },
-    [showToast]
+    [activeFavCategoryId, showToast]
   );
 
   const handleSwitchEngine = useCallback(
@@ -302,23 +316,53 @@ export default function App() {
   );
 
   const handleClosePlayer = useCallback(() => {
-    const returnItem = playback?.item;
+    const closing = playback;
     setPlayback(null);
-    if (activeTab === 'matches' && !activePortalId) {
+    if (!closing) return;
+
+    if (closing.origin === 'favorites') {
+      setActivePortalId(null);
+      setActiveSection(null);
+      setActiveFavCategoryId(null);
+      setActiveTab('favorites');
+      const switchedFavKey = `favitem:${closing.portal.id}_${closing.item.mediaType}_${closing.item.id}`;
       waitAndFocus({
-        focusKey: recallFocus('matches'),
+        focusKey: switchedFavKey,
+        selector: `[data-focus-key="${closing.originFocusKey || ''}"], main [data-focus-default="true"]`,
+      });
+      return;
+    }
+
+    if (closing.origin === 'favorites-cat') {
+      setActivePortalId(null);
+      setActiveSection(null);
+      setActiveTab('favorites');
+      const switchedCatItemKey = `favcat-item:${closing.item.id}:${closing.item.seriesNumber || 0}`;
+      waitAndFocus({
+        focusKey: switchedCatItemKey,
+        selector: `[data-focus-key="${closing.originFocusKey || ''}"], main [data-focus-default="true"]`,
+      });
+      return;
+    }
+
+    if (closing.origin === 'matches') {
+      setActivePortalId(null);
+      setActiveSection(null);
+      setActiveFavCategoryId(null);
+      setActiveTab('matches');
+      waitAndFocus({
+        focusKey: closing.originFocusKey || recallFocus('matches'),
         selector: 'main [data-focus-default="true"]',
       });
       return;
     }
-    if (returnItem) {
-      const exactKey = `item:${returnItem.id}:${returnItem.seriesNumber || 0}`;
-      waitAndFocus({
-        focusKey: exactKey,
-        selector: `[data-focus-key="favitem:${playback?.portal.id}_${returnItem.mediaType}_${returnItem.id}"], main [data-focus-default="true"]`,
-      });
-    }
-  }, [playback, activeTab, activePortalId]);
+
+    const exactKey = `item:${closing.item.id}:${closing.item.seriesNumber || 0}`;
+    waitAndFocus({
+      focusKey: exactKey,
+      selector: `[data-focus-key="${closing.originFocusKey || ''}"], main [data-focus-default="true"]`,
+    });
+  }, [playback]);
 
   // Global LG webOS TV D-pad & Back button controller
   useEffect(() => {
@@ -349,7 +393,18 @@ export default function App() {
           waitAndFocus({ focusKey: prevPortal, selector: 'main [data-focus-default="true"]' });
           return;
         }
+        if (activeTab === 'favorites' && activeFavCategory && activeFavCatPortal) {
+          // Let FavoritesCategoryView step back through Season -> Show -> Favorites root
+          const favCatEvt = new CustomEvent('zentv:favcat-back', { cancelable: true });
+          window.dispatchEvent(favCatEvt);
+          if (favCatEvt.defaultPrevented) return;
+          const prevFavCat = `favcat:${activeFavCategory.id}`;
+          setActiveFavCategoryId(null);
+          waitAndFocus({ focusKey: prevFavCat, selector: 'main [data-focus-default="true"]' });
+          return;
+        }
         if (activeTab !== 'home') {
+          setActiveFavCategoryId(null);
           setActiveTab('home');
           waitAndFocus({ focusKey: recallFocus('home'), selector: 'main [data-focus-default="true"]' });
         }
@@ -379,7 +434,7 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('pointerover', onPointerOver);
     };
-  }, [playback, matchModalOpen, settingsModalOpen, portalModalOpen, activePortal, activeTab]);
+  }, [playback, matchModalOpen, settingsModalOpen, portalModalOpen, activePortal, activeTab, activeFavCategory, activeFavCatPortal]);
 
   // Rank portals, favorites, and favorite categories with ZenTV SearchMatcher
   const filteredPortals = useMemo(
@@ -450,6 +505,7 @@ export default function App() {
                   setActiveTab(item.id);
                   setActivePortalId(null);
                   setActiveSection(null);
+                  setActiveFavCategoryId(null);
                   waitAndFocus({ selector: 'main [data-focus-default="true"]', timeoutMs: 800 });
                 }}
                 className={`flex items-center gap-3.5 rounded-2xl border px-4 py-3.5 text-left text-base font-medium whitespace-nowrap ${
@@ -475,15 +531,21 @@ export default function App() {
           <PortalBrowserView
             portal={activePortal}
             section={activeSection}
-            initialCategoryId={pendingCat?.id}
-            initialCategoryTitle={pendingCat?.title}
             searchQuery={searchQuery}
             favorites={favorites}
             favoriteCategories={favoriteCategories}
             onSelectSection={setActiveSection}
-            onClearInitialCategory={() => setPendingCat(null)}
+            onClearInitialCategory={() => {}}
             onUpdatePortal={handleSavePortal}
-            onPlayItem={(item, playlist) => setPlayback({ portal: activePortal, item, playlist })}
+            onPlayItem={(item, playlist) =>
+              setPlayback({
+                portal: activePortal,
+                item,
+                playlist,
+                origin: 'portal',
+                originFocusKey: `item:${item.id}:${item.seriesNumber || 0}`,
+              })
+            }
             onToggleFavorite={handleToggleFavorite}
             onToggleFavoriteCategory={handleToggleFavoriteCategory}
             onBackToHome={() => {
@@ -499,9 +561,18 @@ export default function App() {
             settings={settings}
             portals={portals}
             favoriteCategories={favoriteCategories}
-            onPlayStalkerChannel={(portal, item, playlist) =>
-              setPlayback({ portal, item, playlist })
-            }
+            onPlayStalkerChannel={(portal, item, playlist) => {
+              setActivePortalId(null);
+              setActiveSection(null);
+              setActiveFavCategoryId(null);
+              setPlayback({
+                portal,
+                item,
+                playlist,
+                origin: 'matches',
+                originFocusKey: recallFocus('matches') || undefined,
+              });
+            }}
             onSwitchEngine={handleSwitchEngine}
             onNotify={showToast}
             onModalActiveChange={setMatchModalOpen}
@@ -512,6 +583,31 @@ export default function App() {
             favoriteCategories={favoriteCategories}
             onChange={handleSettingsChange}
             onModalActiveChange={setSettingsModalOpen}
+          />
+        ) : activeTab === 'favorites' && activeFavCategory && activeFavCatPortal ? (
+          <FavoritesCategoryView
+            favCategory={activeFavCategory}
+            portal={activeFavCatPortal}
+            searchQuery={searchQuery}
+            favorites={favorites}
+            onUpdatePortal={handleSavePortal}
+            onPlayItem={(item, playlist) => {
+              setActivePortalId(null);
+              setActiveSection(null);
+              setPlayback({
+                portal: activeFavCatPortal,
+                item,
+                playlist,
+                origin: 'favorites-cat',
+                originFocusKey: `favcat-item:${item.id}:${item.seriesNumber || 0}`,
+              });
+            }}
+            onToggleFavorite={handleToggleFavorite}
+            onBackToFavorites={() => {
+              const prevFavCat = `favcat:${activeFavCategory.id}`;
+              setActiveFavCategoryId(null);
+              waitAndFocus({ focusKey: prevFavCat, selector: 'main [data-focus-default="true"]' });
+            }}
           />
         ) : activeTab === 'favorites' ? (
           <div className="zen-fade-in px-10 py-9">
@@ -540,9 +636,10 @@ export default function App() {
                           onOpen={() => {
                             const portal = portals.find((p) => p.id === favCat.portalId);
                             if (!portal) return;
-                            setPendingCat({ id: favCat.categoryId, title: favCat.title });
-                            setActivePortalId(portal.id);
-                            setActiveSection(favCat.mediaType);
+                            rememberFocus('favorites', `favcat:${favCat.id}`);
+                            setActivePortalId(null);
+                            setActiveSection(null);
+                            setActiveFavCategoryId(favCat.id);
                           }}
                           onRemove={() => {
                             const portal = portals.find((p) => p.id === favCat.portalId);
@@ -574,15 +671,21 @@ export default function App() {
                             fav={fav}
                             imgUrl={getProxiedImageUrl(fav.item.logoUrl, portal)}
                             isDefault={filteredFavCats.length === 0 && idx === 0}
-                            onOpen={() =>
+                            onOpen={() => {
+                              rememberFocus('favorites', `favitem:${fav.id}`);
+                              setActivePortalId(null);
+                              setActiveSection(null);
+                              setActiveFavCategoryId(null);
                               setPlayback({
                                 portal,
                                 item: fav.item,
                                 playlist: filteredFavorites
                                   .filter((x) => x.mediaType === 'itv' && x.portalId === portal.id)
                                   .map((x) => x.item),
-                              })
-                            }
+                                origin: 'favorites',
+                                originFocusKey: `favitem:${fav.id}`,
+                              });
+                            }}
                             onRemove={() => handleToggleFavorite(portal, fav.item)}
                           />
                         );
@@ -630,6 +733,7 @@ export default function App() {
                     data-focus-scale="subtle"
                     onClick={() => {
                       rememberFocus('home', `portal:${portal.id}`);
+                      setActiveFavCategoryId(null);
                       setActivePortalId(portal.id);
                       setActiveSection(null);
                     }}
